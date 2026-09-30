@@ -361,6 +361,23 @@ func reset_to(pos: Vector3, rot: Vector3) -> void:
 	_publish_wheels(0.0)
 
 
+## Re-seeds GEVP's integrators after something else moved the car, so the jump is
+## a new resting place rather than a step input. Reads the same geometry
+## Wheel.process_suspension() will read next step, so the dampers see no change.
+func _settle_after_teleport() -> void:
+	local_velocity = linear_velocity * global_transform.basis
+	previous_global_position = global_position
+	for w in _wheels:
+		var wheel: Wheel = w["wheel"]
+		wheel.previous_global_position = wheel.global_position
+		wheel.force_raycast_update()
+		var length := wheel.spring_length
+		if wheel.is_colliding():
+			length = wheel.get_collision_point().distance_to(wheel.global_position) - wheel.tire_radius
+		wheel.previous_compression = clampf(
+			(wheel.spring_length - length) * 1000.0, 0.0, wheel.spring_length * 1000.0)
+
+
 func get_wheel(wheel_name: String) -> Dictionary:
 	for w in _wheels:
 		if w["name"] == wheel_name:
@@ -436,6 +453,13 @@ func power_to_weight() -> float:
 func _physics_process(delta: float) -> void:
 	if delta <= 0.0:
 		return
+	# The race director holds a car on its grid slot by writing global_position
+	# directly, and a Manunda slot sits about a wheel radius below the ride height
+	# the springs want. GEVP's bump stop answers any strut closing faster than
+	# 5 m/s with roughly 300 m/s2, so that one-frame step throws the car off the
+	# line. Same reason reset_to() below resets the dampers' history.
+	if (global_position - previous_global_position).length() > maxf(0.5, speed_mps * delta * 3.0):
+		_settle_after_teleport()
 	_update_turbo(delta)
 	# GEVP scales its normalised torque curve by this, so the boost belongs here.
 	max_torque = spec.na_peak_torque_nm() * (1.0 + boost * spec.turbo_boost_multiplier)
