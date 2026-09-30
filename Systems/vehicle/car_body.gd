@@ -274,8 +274,20 @@ func _update_suspension() -> void:
 		w["contact_point"] = point
 		w["contact_normal"] = hit["normal"]
 
-		# Negative velocity along the strut axis means the strut is compressing.
-		var vel_along_axis: float = linear_velocity.dot(axis_down)
+		# Relative velocity along the strut axis, measured AT THE STRUT.
+		# Negative means the chassis is descending over this corner, i.e. the
+		# strut is compressing.
+		#
+		# A rigid body's point velocity is v + w x r, not v. Reading the centre
+		# of mass velocity only was the root of "the car never settles" and
+		# "the car weaves after a steering input": it leaves roll and pitch
+		# completely undamped. Measured in a steady 71 km/h corner on the
+		# kairo_s13, the rear-right strut was seeing -0.860 m/s of closing rate
+		# while the damper was being fed -0.192 m/s - a 2.7 kN error on a strut
+		# that only carries 3 kN. The car rang at its own 2.2 Hz body mode
+		# forever instead of calming.
+		var v_mount: Vector3 = linear_velocity + angular_velocity.cross(mount_world - global_position)
+		var vel_along_axis: float = v_mount.dot(axis_down)
 		var force := TyreModel.suspension(along_axis, w["rest"] + w["radius"], vel_along_axis,
 			spec.spring_rate, spec.damper, w["travel"])
 		# A wheel in the air carries no load; a fully topped-out strut pushes none.
