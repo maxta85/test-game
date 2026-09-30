@@ -41,7 +41,7 @@ window/vsync/vsync_mode=1
 [physics]
 
 3d/default_gravity=9.8
-common/physics_ticks_per_second=60
+common/physics_ticks_per_second=120
 common/max_physics_steps_per_frame=8
 3d/solver/solver_iterations=12
 

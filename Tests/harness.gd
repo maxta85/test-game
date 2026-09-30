@@ -13,9 +13,16 @@ var _failures: Array[String] = []
 var tree: SceneTree = null
 
 
-## Advances `n` physics frames.
+## Advances `n` frames of simulated time. The suites are written in 60 Hz frames,
+## so the count is scaled to the project's physics rate: doubling the physics
+## rate must not quietly halve every test's simulated time.
+const REFERENCE_HZ := 60.0
+
+
+## Advances `n` 60 Hz frames of simulated time.
 func ticks(n: int) -> void:
-	for i in n:
+	var frames := maxi(1, int(round(n * float(Engine.physics_ticks_per_second) / REFERENCE_HZ)))
+	for i in frames:
 		await tree.physics_frame
 
 
