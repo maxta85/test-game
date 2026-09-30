@@ -95,12 +95,44 @@ func peak_power_kw() -> float:
 	return best * redline / 1000.0 * 0.9
 
 
-## Peak crank torque including full boost, in Nm.
-func peak_torque_nm() -> float:
+## Peak power to weight, in kW per tonne. What the garage and the upgrade screen
+## rank cars by.
+func power_to_weight() -> float:
+	return peak_power_kw() / (mass / 1000.0)
+
+
+## Crank torque at `rpm` from the piecewise-linear [[rpm, Nm], ...] curve.
+## Clamps at both ends so a bad curve cannot produce a spike.
+func torque_at(rpm: float) -> float:
+	if torque_curve.is_empty():
+		return 0.0
+	if rpm <= float(torque_curve[0][0]):
+		return float(torque_curve[0][1])
+	var last: Array = torque_curve[torque_curve.size() - 1]
+	if rpm >= float(last[0]):
+		return float(last[1])
+	for i in range(torque_curve.size() - 1):
+		var a: Array = torque_curve[i]
+		var b: Array = torque_curve[i + 1]
+		var r0: float = float(a[0])
+		var r1: float = float(b[0])
+		if r0 <= rpm and rpm <= r1:
+			return lerpf(float(a[1]), float(b[1]), (rpm - r0) / maxf(r1 - r0, 0.001))
+	return float(last[1])
+
+
+## Peak crank torque from the curve, ignoring boost. `peak_torque_nm()` is that
+## plus whatever the turbo is currently making.
+func na_peak_torque_nm() -> float:
 	var best := 0.0
 	for p in torque_curve:
 		best = maxf(best, float(p[1]))
-	return best * (1.0 + turbo_boost_multiplier)
+	return best
+
+
+## Peak crank torque including full boost, in Nm.
+func peak_torque_nm() -> float:
+	return na_peak_torque_nm() * (1.0 + turbo_boost_multiplier)
 
 
 ## Theoretical top speed (m/s) from power vs drag, ignoring gearing limits.
@@ -139,7 +171,7 @@ func zero_to_hundred() -> float:
 		if gear < gears.size() - 1 and rpm > shift_up_rpm:
 			gear += 1
 			continue
-		var demand: float = TyreModel.torque_from_curve(torque_curve, rpm) * ratio
+		var demand: float = torque_at(rpm) * ratio
 		# A turbo makes its boost over the first part of the pull, not instantly.
 		if has_turbo:
 			demand *= 1.0 + turbo_boost_multiplier * clampf(t / maxf(turbo_spool_time * 3.0, 0.1), 0.0, 1.0)

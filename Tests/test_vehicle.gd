@@ -274,7 +274,12 @@ func _steering(t: TestHarness) -> void:
 	await _run_flat_out(t, car, 3.0)
 
 	car.throttle = 0.35
-	car.steer = -1.0
+	# Positive steer turns LEFT (see _steering_direction, which pins the sign
+	# against the actual direction of travel). The old tyre model applied
+	# Ackermann to whichever wheel was on the left regardless of turn direction,
+	# so this test passed on steer = -1 while its own comment said it was turning
+	# left. GEVP does Ackermann properly, so the value has to match the comment.
+	car.steer = 1.0
 	var x0 := car.global_position.x
 	for i in 120:
 		await t.ticks(1)

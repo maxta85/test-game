@@ -1,27 +1,23 @@
 class_name CarBody
-extends RigidBody3D
-## Raycast vehicle: 4 suspension struts + a friction-circle tyre model.
+extends "res://addons/gevp/scripts/vehicle.gd"
+## A car: a [Vehicle] from the vendored GEVP addon, dressed in this project's
+## data ([CarSpec]) and this project's input surface.
 ##
-## Written rather than using Godot's built-in vehicle because the brief requires
-## FWD / RWD / AWD to feel genuinely different, handbrake drifts, turbo lag, and
-## tunable weight transfer. Owning the model is what makes that cheap to iterate.
+## The physics - struts, tyres, gearbox, drivetrain, aero - belongs to GEVP. This
+## script's whole job is to translate a [CarSpec] into GEVP's export block, hand
+## the driver and the AI the handful of names they already use, and re-expose the
+## wheel state as plain dictionaries so the exterior, the HUD and the diagnostics
+## keep working unchanged.
 ##
 ## Sign conventions, in Godot 3D:  +X right, +Y up, -Z forward.
 ##
-## Each physics step:
-##   1. cast a ray straight down from each wheel mount
-##   2. suspension force along the strut axis (this is the wheel load)
-##   3. drive/brake torque -> wheel angular velocity -> slip ratio
-##   4. slip angle from the contact patch velocity in the wheel frame
-##   5. tyre forces, clamped by the friction circle
-##   6. apply everything at the contact patch, plus the pitch/roll reaction
+## GEVP drives the other way: its wheels face local +Z. So every wheel is mounted
+## yawed 180 degrees, and the steering input is negated, because GEVP reads
+## positive as a right turn and this project reads positive `steer` as left.
 
 signal telemetry_changed(t: Dictionary)
 
-const AIR_DENSITY := 1.2041
 const G := 9.8
-## How far a tyre rolls before it develops full force, in metres.
-const SPEC_RELAXATION_LENGTH := 0.45
 
 @export var spec: CarSpec
 ## Build the exterior. Physics-only runs (and a couple of headless benches) can
@@ -32,20 +28,36 @@ const SPEC_RELAXATION_LENGTH := 0.45
 var visual: CarVisual = null
 
 # --- driver inputs (set by the player controller or the AI) ---
-var throttle := 0.0
-var brake := 0.0
-var steer := 0.0        ## -1 (full right) .. +1 (full left). Positive yaws toward
-                        ## -X from a -Z heading, because the wheel basis is
-                        ## rotated about +Y (see the steering block below).
-                        ## This was documented as the opposite for a while.
-var handbrake := 0.0
+var throttle := 0.0:
+	get:
+		return throttle_input
+	set(v):
+		throttle_input = clampf(v, 0.0, 1.0)
+var brake := 0.0:
+	get:
+		return brake_input
+	set(v):
+		brake_input = clampf(v, 0.0, 1.0)
+## -1 (full right) .. +1 (full left). Positive yaws toward -X from a -Z heading.
+## This was documented as the opposite for a while.
+var steer := 0.0:
+	get:
+		return -steering_input
+	set(v):
+		steering_input = clampf(v, -1.0, 1.0)
+var handbrake := 0.0:
+	get:
+		return handbrake_input
+	set(v):
+		handbrake_input = clampf(v, 0.0, 1.0)
 
 # --- drivetrain state ---
+## GEVP keeps `current_gear` (-1 reverse, 0 neutral, 1..n forward). It is
+## inherited rather than redeclared so the HUD's "R" and the gearbox share one
+## number - two gear counters is how the tacho and the gear label drift apart.
 var engine_rpm := 850.0
-var current_gear := 1     ## -1 reverse, 0 neutral, 1..n forward
-var boost := 0.0          ## 0..1 turbo spool
-var shift_timer := 0.0
 var engine_torque := 0.0  ## Nm at the crank, after boost and redline cut
+var boost := 0.0          ## 0..1 turbo spool
 
 # --- readouts for HUD / AI / audio ---
 var speed_mps := 0.0
@@ -69,23 +81,164 @@ func _ready() -> void:
 	# force spins it like a top.
 	collision_layer = 2
 	collision_mask = 1 | 2 | 3
-	mass = spec.mass
-	# Centre of mass: the highest-leverage handling parameter on a street car.
-	# The body origin sits at hub height, so the CoG offset is measured from
-	# there: `cg_height` above the contact patch, shifted rearward by mass_bias_z.
-	center_of_mass_mode = RigidBody3D.CENTER_OF_MASS_MODE_CUSTOM
-	center_of_mass = Vector3(0.0, cg_height_offset(), spec.mass_bias_z)
 	angular_damp = 0.4
 	linear_damp = 0.0
 	continuous_cd = true
+	_configure_vehicle()
 	_build_collision_shape()
-	_build_wheels()
+	_mount_wheels()
+	initialize()
+	# GEVP's mount yaw lives in `toe` because `Wheel.steer()` rewrites the node's
+	# own rotation.y every step, leaving no other place to put it.
+	for wheel in wheel_array:
+		wheel.toe = 0.0
+	# initialize() also derived the handbrake force from its own fudge factor.
+	# That one the roster owns, so replace it with the spec's torque: the rear
+	# axle receives `max_handbrake_force` scaled by its brake bias, twice.
+	max_handbrake_force = spec.handbrake_torque / maxf(rear_axle.brake_bias, 0.05)
+	_publish_wheels(0.0)
 	if build_visual:
 		visual = CarVisual.new()
 		visual.name = "Visual"
 		add_child(visual)
 		visual.build(spec)
 	reset_to(spec.start_position, spec.start_rotation)
+
+
+## Translates a [CarSpec] into GEVP's export block. Everything physical the roster
+## controls lands here; whatever is left alone is GEVP's own tuning.
+func _configure_vehicle() -> void:
+	vehicle_mass = spec.mass
+	# GEVP's own automatic transmission is off because it fights the manual
+	# paddles, and because shift_up_rpm / shift_down_rpm in the roster are the
+	# shift policy - they are applied by auto_shift() instead.
+	automatic_transmission = false
+	inertia_multiplier = 1.0
+
+	# --- geometry ---
+	# GEVP measures spring length from the wheel node down to the contact patch
+	# and derives its own spring rate from the compression it wants at rest, so
+	# handing it our travel and our static sag gives it our spring rate.
+	var travel := spec.suspension_travel
+	var front_weight := clampf(0.5 - spec.mass_bias_z / spec.wheelbase, 0.2, 0.8)
+	front_weight_distribution = front_weight
+	front_spring_length = travel
+	rear_spring_length = travel
+	front_resting_ratio = _rest_ratio()
+	rear_resting_ratio = _rest_ratio()
+	# One damper number for compression and rebound, so GEVP's asymmetry
+	# multipliers stay at 1 and the damping ratio carries the whole of it.
+	front_bump_damp_multiplier = 1.0
+	front_rebound_damp_multiplier = 1.0
+	rear_bump_damp_multiplier = 1.0
+	rear_rebound_damp_multiplier = 1.0
+	_configure_axle(true, front_weight)
+	_configure_axle(false, 1.0 - front_weight)
+	# The origin is at hub height, so the CoG offset is measured from there.
+	center_of_gravity_height_offset = cg_height_offset() - _strut_top()
+
+	# --- tyres ---
+	front_tire_radius = spec.tyre_radius
+	rear_tire_radius = spec.tyre_radius
+	# GEVP's coefficient of friction is the same "mu" this roster means by
+	# tyre_peak_mu, so it is the one that has to move with the car. Its default
+	# longitudinal share is 0.5, which caps drive and brake force at half of mu
+	# and leaves every car traction-limited to about 1.4 m/s2; the brush model
+	# enforces the friction circle through `deflect` instead, so 1.0 is both
+	# faster and no less physical.
+	coefficient_of_friction["Road"] = spec.tyre_peak_mu
+	longitudinal_grip_ratio["Road"] = 1.0
+	front_wheel_mass = _wheel_mass()
+	rear_wheel_mass = _wheel_mass()
+
+	# --- brakes and steering ---
+	front_brake_bias = spec.brake_bias
+	max_steering_angle = spec.max_steer
+	# The roster has no toe-in field, and GEVP adds `toe` to the reported steer
+	# angle, so leaving the default in would put 0.01 rad into every wheel.
+	front_toe = 0.0
+	rear_toe = 0.0
+
+	# --- engine and gearbox ---
+	max_rpm = spec.redline
+	idle_rpm = spec.idle_rpm
+	motor_moment = spec.engine_inertia
+	motor_drag = spec.engine_brake_torque / maxf(spec.redline, 1.0)
+	max_torque = spec.na_peak_torque_nm()
+	torque_curve = _torque_curve()
+	var ratios: Array[float] = []
+	for g in spec.gears:
+		if float(g) > 0.0:
+			ratios.append(float(g))
+	gear_ratios = ratios
+	reverse_ratio = float(spec.gears[1]) if spec.gears.size() > 1 else 3.0
+	final_drive = spec.final_drive
+	shift_time = spec.shift_time
+
+	# --- drivetrain: FWD / RWD / AWD is one number here ---
+	match spec.drive:
+		"fwd": front_torque_split = 1.0
+		"rwd": front_torque_split = 0.0
+		"awd": front_torque_split = 1.0 - spec.torque_split
+		_: front_torque_split = 0.0
+
+	# --- aero ---
+	air_density = CarSpec.AIR_DENSITY
+	frontal_area = spec.drag_area
+	coefficient_of_drag = spec.drag_coefficient
+
+
+## Sets the strut numbers for the axle carrying `front_weight` of the car's
+## weight. GEVP turns these into the per-wheel spring and damper coefficients
+## from the same formulas, so they are derived here rather than restated.
+func _configure_axle(front: bool, front_weight: float) -> void:
+	var weight := _static_load(front_weight)
+	var travel := spec.suspension_travel
+	var rest := _rest_ratio()
+	var rate := weight / (travel * rest * 1000.0)   ## N/mm
+	var critical := 2.0 * sqrt(rate * weight) * 0.01 ## N/(mm/s)
+	var zeta := spec.damper * 0.001 / maxf(critical, 0.0001)
+	var arb := spec.anti_roll * 0.001 / maxf(rate, 0.0001)
+	if front:
+		front_damping_ratio = zeta
+		front_arb_ratio = arb
+	else:
+		rear_damping_ratio = zeta
+		rear_arb_ratio = arb
+
+
+## Static load carried by one wheel at a given front-weight fraction, in newtons.
+func _static_load(front_weight: float) -> float:
+	return spec.mass * front_weight * G * 0.5
+
+
+## Fraction of the strut travel the car sits on at rest, i.e. the static sag.
+func _rest_ratio() -> float:
+	var travel := spec.suspension_travel
+	return clampf(_static_load(0.5) / (spec.spring_rate * travel), 0.05, 0.95)
+
+
+## Wheel mass that gives the rotational inertia the spec asks for.
+func _wheel_mass() -> float:
+	return 2.0 * spec.wheel_inertia / maxf(spec.tyre_radius * spec.tyre_radius, 0.01)
+
+
+## Height of the wheel nodes above the origin: the strut length left over after
+## the car has settled onto its springs, so the hub lands on the origin.
+func _strut_top() -> float:
+	return spec.suspension_travel * (1.0 - _rest_ratio())
+
+
+## GEVP's torque curve is normalised: x is rpm as a fraction of the redline, y
+## is torque as a fraction of `max_torque`. Boost rides on `max_torque` instead,
+## which is what keeps the spool alive.
+func _torque_curve() -> Curve:
+	var curve := Curve.new()
+	var peak := maxf(spec.na_peak_torque_nm(), 1.0)
+	for p in spec.torque_curve:
+		curve.add_point(Vector2(clampf(float(p[0]) / spec.redline, 0.0, 1.0), float(p[1]) / peak))
+	curve.bake()
+	return curve
 
 
 ## Chassis box, sitting above the origin so its underside clears the road at
@@ -102,56 +255,110 @@ func _build_collision_shape() -> void:
 	add_child(shape)
 
 
-func _build_wheels() -> void:
+## Builds the four [Wheel] rays.
+##
+## The nodes carry the mount positions in the car's own space (-Z forward), which
+## is what GEVP reads the axle positions and the track width off. They are not
+## yawed: measured, GEVP's tyre forces work out with the wheel's +Z pointing at
+## the car's rear, and it drives the car forwards.
+func _mount_wheels() -> void:
 	_wheels.clear()
+	var top := _strut_top()
 	var half_base := spec.wheelbase * 0.5
 	var half_track := spec.track_width * 0.5
 	var layout := [
-		{"name": "FL", "pos": Vector3(-half_track, 0.0, -half_base), "front": true, "side": -1.0},
-		{"name": "FR", "pos": Vector3(half_track, 0.0, -half_base), "front": true, "side": 1.0},
-		{"name": "RL", "pos": Vector3(-half_track, 0.0, half_base), "front": false, "side": -1.0},
-		{"name": "RR", "pos": Vector3(half_track, 0.0, half_base), "front": false, "side": 1.0},
+		{"name": "FL", "pos": Vector3(-half_track, top, -half_base), "front": true},
+		{"name": "FR", "pos": Vector3(half_track, top, -half_base), "front": true},
+		{"name": "RL", "pos": Vector3(-half_track, top, half_base), "front": false},
+		{"name": "RR", "pos": Vector3(half_track, top, half_base), "front": false},
 	]
 	for w in layout:
+		var wheel := Wheel.new()
+		wheel.name = String(w["name"])
+		wheel.position = w["pos"]
+		# GEVP dereferences this unconditionally in Wheel.initialize().
+		var hub := Node3D.new()
+		hub.name = "Hub"
+		wheel.add_child(hub)
+		wheel.wheel_node = hub
+		add_child(wheel)
 		_wheels.append({
 			"name": w["name"],
-			"mount": w["pos"],                 ## strut top, in body space
+			"wheel": wheel,
 			"front": w["front"],
-			"side": w["side"],
 			"radius": spec.tyre_radius,
-			"rest": spec.suspension_rest,
-			"travel": spec.suspension_travel,
-			"omega": 0.0,                      ## rad/s
+			"omega": 0.0,                      ## rad/s, positive rolling forward
 			"load": 0.0,                       ## N of vertical wheel load
 			"contact": false,
-			"contact_point": Vector3.ZERO,
-			"contact_normal": Vector3.UP,
 			"compression": 0.0,
-			"slip_ratio": 0.0,
+			"slip_ratio": 0.0,                 ## positive = spinning faster than the road
 			"slip_angle": 0.0,
-			"sr_smooth": 0.0,
 			"fx": 0.0,
 			"fy": 0.0,
-			"spin_vis": 0.0,                  ## radians, for the visual wheel mesh
+			"spin_vis": 0.0,                   ## radians, for the visual wheel mesh
 			"steer_angle": 0.0,
-			"surface_mu": 1.0,
 		})
+	front_left_wheel = _wheel("FL")
+	front_right_wheel = _wheel("FR")
+	rear_left_wheel = _wheel("RL")
+	rear_right_wheel = _wheel("RR")
+
+
+func _wheel(wheel_name: String) -> Wheel:
+	return get_wheel(wheel_name)["wheel"]
+
+
+## Reads GEVP's per-step wheel state into the dictionaries everything else reads.
+## GEVP's signs are the mirror image of ours: its wheels face local +Z, so `spin`
+## runs negative going forward, and its x/y force axes are lateral/longitudinal.
+func _publish_wheels(delta: float) -> void:
+	wheelspin = 0.0
+	for w in _wheels:
+		var wheel: Wheel = w["wheel"]
+		w["omega"] = -wheel.spin
+		w["load"] = wheel.spring_force
+		w["contact"] = wheel.is_colliding()
+		w["compression"] = (wheel.spring_length - wheel.spring_current_length) * 1000.0
+		w["slip_ratio"] = -wheel.slip_vector.y
+		w["slip_angle"] = wheel.slip_vector.x
+		w["fx"] = wheel.force_vector.y
+		w["fy"] = wheel.force_vector.x
+		w["steer_angle"] = wrapf(wheel.rotation.y, -PI, PI)
+		w["spin_vis"] = fposmod(float(w["spin_vis"]) + float(w["omega"]) * delta, TAU)
+		if wheel.is_driven and bool(w["contact"]):
+			wheelspin = maxf(wheelspin, float(w["slip_ratio"]))
 
 
 func reset_to(pos: Vector3, rot: Vector3) -> void:
 	linear_velocity = Vector3.ZERO
 	angular_velocity = Vector3.ZERO
-	rotation = Vector3.ZERO
-	angular_velocity = Vector3.ZERO
 	global_transform = Transform3D(Basis.from_euler(rot), pos)
-	engine_rpm = spec.idle_rpm
+	# GEVP derives its velocity from the last position delta and its dampers from
+	# the last compression, so a teleport that leaves those behind launches the
+	# car on the next step.
+	local_velocity = Vector3.ZERO
+	previous_global_position = global_position
+	speed = 0.0
+	motor_rpm = spec.idle_rpm
 	current_gear = 1
-	boost = 0.0
-	shift_timer = 0.0
+	requested_gear = 1
+	is_shifting = false
+	throttle_amount = 0.0
+	brake_amount = 0.0
+	clutch_amount = 0.0
+	steering_amount = 0.0
 	for w in _wheels:
+		var wheel: Wheel = w["wheel"]
+		wheel.spin = 0.0
+		wheel.previous_compression = 0.0
+		wheel.previous_global_position = global_position
+		wheel.slip_vector = Vector2.ZERO
+		wheel.force_vector = Vector2.ZERO
+		wheel.spring_force = 0.0
 		w["omega"] = 0.0
 		w["spin_vis"] = 0.0
 		w["load"] = 0.0
+	_publish_wheels(0.0)
 
 
 func get_wheel(wheel_name: String) -> Dictionary:
@@ -185,49 +392,59 @@ func car_up() -> Vector3:
 	return global_transform.basis.y
 
 
-func is_driving_wheel(w: Dictionary) -> bool:
-	match spec.drive:
-		"rwd": return not w["front"]
-		"fwd": return w["front"]
-		"awd": return true
-	return false
+func shift_up() -> bool:
+	return _shift(1)
 
 
-func gear_ratio(g: int) -> float:
-	if g < 0 or g >= spec.gears.size():
-		return 0.0
-	return float(spec.gears[g])
+func shift_down() -> bool:
+	return _shift(-1)
 
 
-## Fraction of drive torque sent to an axle. Front-drive, rear-drive and
-## all-wheel-drive are just three different answers to this question.
-func _axle_share(front: bool) -> float:
-	match spec.drive:
-		"fwd": return 1.0 if front else 0.0
-		"rwd": return 0.0 if front else 1.0
-		"awd": return (1.0 - spec.torque_split) if front else spec.torque_split
-	return 0.0
+func _shift(count: int) -> bool:
+	if is_shifting:
+		return false
+	var wanted := current_gear + count
+	if wanted > gear_ratios.size() or wanted < -1:
+		return false
+	shift(count)
+	return true
+
+
+## Picks the gear that suits road speed. Used by the AI and available to the
+## player; the manual paddles above still work if they want them.
+##
+## Decides on ROAD speed, not wheel speed. Using wheel speed means a wheelspinning
+## launch runs the box up to top gear in second and the car then bogs.
+func auto_shift() -> void:
+	if is_shifting:
+		return
+	if current_gear <= 0:
+		if throttle > 0.3:
+			shift(1)
+		return
+	var rpm_in_gear: float = speed_mps / maxf(spec.tyre_radius, 0.05) * get_gear_ratio(current_gear) * 60.0 / TAU
+	if rpm_in_gear > spec.shift_up_rpm and current_gear < gear_ratios.size():
+		shift(1)
+	elif rpm_in_gear < spec.shift_down_rpm and current_gear > 1:
+		shift(-1)
+
+
+func power_to_weight() -> float:
+	return spec.power_to_weight()
 
 
 func _physics_process(delta: float) -> void:
 	if delta <= 0.0:
 		return
+	_update_turbo(delta)
+	# GEVP scales its normalised torque curve by this, so the boost belongs here.
+	max_torque = spec.na_peak_torque_nm() * (1.0 + boost * spec.turbo_boost_multiplier)
+	super._physics_process(delta)
+	engine_rpm = motor_rpm
+	engine_torque = torque_output
+	_publish_wheels(delta)
+	_apply_downforce()
 	_update_telemetry()
-	_update_suspension()
-	_update_engine(delta)
-	_update_tyres(delta)
-	_apply_aero()
-
-
-# ----------------------------------------------------------------- telemetry
-func _update_telemetry() -> void:
-	speed_mps = linear_velocity.length()
-	speed_kph = speed_mps * 3.6
-	if speed_mps > 1.0:
-		slip_angle_body = atan2(linear_velocity.dot(right()), maxf(absf(linear_velocity.dot(forward())), 0.8))
-	else:
-		slip_angle_body = 0.0
-
 	_telemetry_tick += 1
 	if _telemetry_tick % 6 == 0:
 		telemetry_changed.emit({
@@ -237,133 +454,10 @@ func _update_telemetry() -> void:
 		})
 
 
-# ---------------------------------------------------------------- suspension
-func _update_suspension() -> void:
-	var space := get_world_3d().direct_space_state
-	var inv_basis := global_transform.basis.orthonormalized().transposed()
-	wheels_on_ground = 0
-
-	for w in _wheels:
-		# The hub sits at the mount point; the strut extends `rest` above it, so the
-		# strut top is the ray origin. At full droop the hub is `rest` below the
-		# strut top, and the tyre touches ground when that gap is `radius`.
-		var top: Vector3 = w["mount"] + Vector3(0.0, w["rest"], 0.0)
-		var mount_world := global_transform * top
-		# Cast along the body's local down so a rolled car gets rolled struts.
-		var axis_down := (inv_basis * Vector3.DOWN).normalized()
-		var reach: float = w["radius"] + w["rest"] + 0.30
-		var query := PhysicsRayQueryParameters3D.create(mount_world, mount_world + axis_down * reach)
-		query.collision_mask = 1
-		query.exclude = [get_rid()]
-
-		var hit := space.intersect_ray(query)
-		if hit.is_empty():
-			w["contact"] = false
-			w["load"] = 0.0
-			w["compression"] = 0.0
-			continue
-
-		wheels_on_ground += 1
-		var point: Vector3 = hit["position"]
-		var dist := mount_world.distance_to(point)
-		var axis_len := axis_down.length()   # 1.0, but keep it explicit
-		var along_axis: float = dist / axis_len
-		var compress: float = clampf(w["rest"] - (along_axis - w["radius"]), 0.0, w["travel"])
-		w["compression"] = compress
-		w["contact"] = true
-		w["contact_point"] = point
-		w["contact_normal"] = hit["normal"]
-
-		# Negative velocity along the strut axis means the strut is compressing.
-		var vel_along_axis: float = linear_velocity.dot(axis_down)
-		var force := TyreModel.suspension(along_axis, w["rest"] + w["radius"], vel_along_axis,
-			spec.spring_rate, spec.damper, w["travel"])
-		# A wheel in the air carries no load; a fully topped-out strut pushes none.
-		w["load"] = maxf(force, 0.0)
-		if w["load"] > 0.0:
-			# The strut pushes the chassis UP, i.e. opposite the cast direction.
-			apply_force(-axis_down * w["load"], point - global_position)
-
-	_apply_anti_roll("FL", "FR")
-	_apply_anti_roll("RL", "RR")
-
-
-## Anti-roll bar: resists the difference in compression across an axle. Cheaper
-## and more predictable than letting the car lean on tyre stiffness alone, and it
-## is a large part of why the car feels planted rather than wallowy.
-func _apply_anti_roll(a_name: String, b_name: String) -> void:
-	var a := get_wheel(a_name)
-	var b := get_wheel(b_name)
-	if a.is_empty() or b.is_empty():
-		return
-	if not a["contact"] and not b["contact"]:
-		return
-	var delta_comp: float = float(a["compression"]) - float(b["compression"])
-	if absf(delta_comp) < 0.0005:
-		return
-	# Signed: push the more-compressed wheel up and its partner down. Clamping
-	# this to one sign turns the bar into a one-way shove that rolls the car.
-	var arb_force: float = clampf(delta_comp * spec.anti_roll, -8000.0, 8000.0)
-	var up := car_up()
-	if a["contact"]:
-		apply_force(up * arb_force, a["contact_point"] - global_position)
-	if b["contact"]:
-		apply_force(-up * arb_force, b["contact_point"] - global_position)
-
-
-# -------------------------------------------------------------------- engine
-func _update_engine(delta: float) -> void:
-	_update_turbo(delta)
-
-	if shift_timer > 0.0:
-		shift_timer = maxf(shift_timer - delta, 0.0)
-
-	# Engine speed follows the driven wheels through the gearing, with a floor at
-	# a throttle-dependent idle so the car cannot stall while stationary and the
-	# tacho still reads sensibly.
-	var driven_wheel_omega := 0.0
-	var driven := 0
-	for w in _wheels:
-		if is_driving_wheel(w):
-			driven_wheel_omega += w["omega"]
-			driven += 1
-	if driven == 0:
-		driven = 1
-	driven_wheel_omega /= driven
-
-	var ratio := gear_ratio(current_gear) * spec.final_drive
-	var geared_rpm := absf(driven_wheel_omega) * ratio * 60.0 / TAU
-	var free_rpm: float = spec.idle_rpm + throttle * (spec.redline - spec.idle_rpm) * 0.55
-	var target_rpm: float = maxf(geared_rpm, free_rpm)
-
-	if absf(geared_rpm - target_rpm) < 500.0:
-		engine_rpm = lerpf(engine_rpm, target_rpm, clampf(delta * 16.0, 0.0, 1.0))
-	else:
-		# Sharp drop when the clutch drops / a gear is selected.
-		engine_rpm = move_toward(engine_rpm, target_rpm, delta * 6000.0)
-	engine_rpm = clampf(engine_rpm, spec.idle_rpm * 0.5, spec.redline * 1.02)
-
-	# Natural rev limiter: cut torque over the last 250 rpm rather than letting
-	# the curve run past the redline.
-	var cut := 1.0
-	if engine_rpm > spec.redline - 250.0:
-		cut = clampf((spec.redline - engine_rpm) / 250.0, 0.0, 1.0)
-
-	var na_torque := TyreModel.torque_from_curve(spec.torque_curve, engine_rpm)
-	var engine_brake := 0.0
-	if throttle < 0.05:
-		engine_brake = spec.engine_brake_torque * (engine_rpm / maxf(spec.redline, 1.0))
-
-	engine_torque = maxf(na_torque * (1.0 + boost * spec.turbo_boost_multiplier) * throttle - engine_brake, 0.0) * cut
-
-
+## First-order turbo lag. Spool time shortens as revs climb past the threshold,
+## because the compressor outruns demand - this is what makes a big single
+## feel like it comes alive in one pull.
 func _update_turbo(delta: float) -> void:
-	if not spec.has_turbo:
-		boost = move_toward(boost, 0.0, delta * 6.0)
-		return
-	# First-order turbo lag. Spool time shortens as revs climb past the threshold,
-	# because the compressor outruns demand - this is what makes a big single
-	# feel like it comes alive in one pull.
 	var headroom: float = clampf((engine_rpm - spec.turbo_threshold_rpm) / 2500.0, 0.0, 1.0)
 	if throttle > 0.05 and engine_rpm > spec.turbo_threshold_rpm:
 		var tau: float = maxf(spec.turbo_spool_time * (1.0 - 0.55 * headroom), 0.02)
@@ -372,199 +466,22 @@ func _update_turbo(delta: float) -> void:
 		boost = move_toward(boost, 0.0, delta / maxf(spec.turbo_blowoff_time, 0.02))
 
 
-func shift_up() -> bool:
-	if current_gear < spec.gears.size() - 1 and shift_timer <= 0.0 and current_gear >= 0:
-		current_gear += 1
-		shift_timer = spec.shift_time
-		return true
-	return false
-
-
-func shift_down() -> bool:
-	if current_gear > -1 and shift_timer <= 0.0:
-		current_gear -= 1
-		shift_timer = spec.shift_time
-		return true
-	return false
-
-
-## Picks the gear that suits road speed. Used by the AI and available to the
-## player; the manual paddles above still work if they want them.
-func auto_shift() -> void:
-	if shift_timer > 0.0:
-		return
-	if current_gear <= 0:
-		if throttle > 0.3:
-			current_gear = 1
-			shift_timer = spec.shift_time
-		return
-	# Decide on ROAD speed, not wheel speed. Using wheel speed means a wheelspinning
-	# launch runs the box up to top gear in second and the car then bogs.
-	var road_omega: float = speed_mps / maxf(spec.tyre_radius, 0.05)
-	var rpm_in_gear: float = road_omega * gear_ratio(current_gear) * spec.final_drive * 60.0 / TAU
-	if rpm_in_gear > spec.shift_up_rpm and current_gear < spec.gears.size() - 1:
-		shift_up()
-	elif rpm_in_gear < spec.shift_down_rpm and current_gear > 1:
-		shift_down()
-
-
-# --------------------------------------------------------------------- tyres
-func _update_tyres(delta: float) -> void:
-	var basis := global_transform.basis
-	var steer_lock := _steer_lock()
-
-	# Torque at the crank reaches the wheels through the box and final drive, then
-	# splits across the driven axles by layout. This is the single most important
-	# line in the car: it is why a front-drive econobox and an all-wheel-drive
-	# turbo do not behave alike.
-	var front_n := 0
-	var rear_n := 0
-	for w in _wheels:
-		if is_driving_wheel(w):
-			if w["front"]:
-				front_n += 1
-			else:
-				rear_n += 1
-	var front_share := _axle_share(true) / float(maxi(front_n, 1))
-	var rear_share := _axle_share(false) / float(maxi(rear_n, 1))
-
-	wheelspin = 0.0
-
-	for w in _wheels:
-		# Speed-sensitive lock plus Ackermann: the inside wheel turns more.
-		var steer_angle := 0.0
-		if w["front"]:
-			# `steer * side` is negative for the inside wheel in either direction, so
-			# Ackermann lengthens the inside wheel's angle and shortens the outside.
-			var ackermann: float = 1.0 + spec.ackermann * steer * float(w["side"])
-			steer_angle = steer * spec.max_steer * steer_lock * ackermann
-		w["steer_angle"] = steer_angle
-
-		var wheel_basis := basis.rotated(Vector3.UP, steer_angle)
-		var fwd := -wheel_basis.z
-		var side := wheel_basis.x
-		var v_forward := linear_velocity.dot(fwd)
-		var v_side := linear_velocity.dot(side)
-
-		# Brake torque for this wheel. The handbrake locks the rear axle only.
-		var brake_torque := brake * spec.brake_torque
-		if w["front"]:
-			brake_torque *= spec.brake_bias
-		if handbrake > 0.0 and not w["front"]:
-			brake_torque = maxf(brake_torque, handbrake * spec.handbrake_torque)
-
-		# Drive torque for this wheel (zero while shifting - the clutch is out).
-		var drive_torque := 0.0
-		if is_driving_wheel(w) and shift_timer <= 0.0:
-			var share: float = front_share if w["front"] else rear_share
-			drive_torque = engine_torque * spec.final_drive * gear_ratio(current_gear) * share
-
-		if not w["contact"]:
-			# Airborne: only drive torque and bearing drag act on the wheel.
-			_integrate_wheel(w, drive_torque, 0.0, 0.0, delta)
-			w["fx"] = 0.0
-			w["fy"] = 0.0
-			w["slip_ratio"] = 0.0
-			w["slip_angle"] = 0.0
-			w["sr_smooth"] = 0.0
-			w["spin_vis"] = fposmod(w["spin_vis"] + w["omega"] * delta, TAU)
-			continue
-
-		var load: float = w["load"]
-		var mu: float = spec.tyre_peak_mu * float(w["surface_mu"])
-		var radius: float = w["radius"]
-
-		var sr := TyreModel.slip_ratio(w["omega"] * radius, v_forward)
-		var sat := TyreModel.slip_angle_tan(v_forward, v_side)
-
-		# Relaxation length: a real tyre carcass takes a few tens of centimetres
-		# of rolling to build its force. Without this the slip ratio flickers
-		# violently at low speed, where the EPS_SPEED denominator makes tiny
-		# velocity errors look like huge slip, and the car chatters in a straight
-		# line. Physically motivated and it is what stops the car buzzing.
-		var roll_speed: float = maxf(absf(v_forward), 2.0)
-		var blend: float = clampf(roll_speed * delta / SPEC_RELAXATION_LENGTH, 0.0, 1.0)
-		var sr_smooth: float = lerp(float(w["sr_smooth"]), sr, blend)
-		w["sr_smooth"] = sr_smooth
-		w["slip_ratio"] = sr_smooth
-		w["slip_angle"] = atan(sat)
-
-		var fx := TyreModel.longitudinal(sr_smooth, load, mu)
-		# lateral() already returns force opposing the slip, so no sign flip here.
-		var fy := TyreModel.lateral(sat, load, mu)
-
-		# Friction circle: combined demand cannot exceed peak grip. Without this a
-		# car can brake and corner at full grip at once, which is the classic tell
-		# of a fake arcade drift model.
-		var clamped := TyreModel.friction_circle(fx, fy, mu * load)
-		fx = clamped.x
-		fy = clamped.y
-		w["fx"] = fx
-		w["fy"] = fy
-
-		if load > 100.0 and absf(sr) > 0.35:
-			wheelspin = maxf(wheelspin, absf(sr))
-
-		# A fully locked tyre cannot also corner.
-		if brake_torque > 0.0 and absf(w["omega"]) < 0.8:
-			fy *= 0.2
-
-		apply_force(fwd * fx + side * fy, w["contact_point"] - global_position)
-
-		# The tyre's longitudinal force reacts back onto the wheel's rotation.
-		# Without this a free-rolling wheel never spins up to match road speed,
-		# so the tyre model sees a huge slip ratio at a standstill and brakes the
-		# car against its own engine. It is also what makes wheelspin self-limiting.
-		_integrate_wheel(w, drive_torque, brake_torque, fx, delta)
-
-		w["spin_vis"] = fposmod(w["spin_vis"] + w["omega"] * delta, TAU)
-
-
-## Integrates one wheel's spin. `tyre_fx` is the longitudinal force the tyre is
-## applying to the road, which reacts as `-fx * radius` back into the wheel.
-## Brakes can lock a wheel (threshold braking, handbrake slides) but can never
-## drive it backwards.
-func _integrate_wheel(w: Dictionary, drive_torque: float, brake_torque: float,
-		tyre_fx: float, delta: float) -> void:
-	var inertia: float = spec.wheel_inertia + float(w["load"]) * 0.0006
-	var radius: float = w["radius"]
-	var omega: float = w["omega"]
-	omega += ((drive_torque - tyre_fx * radius) / maxf(inertia, 0.01)) * delta
-	var brake_delta: float = (brake_torque / maxf(inertia, 0.01)) * delta
-	if brake_delta > 0.0:
-		if absf(omega) <= brake_delta:
-			omega = 0.0
-		else:
-			omega -= signf(omega) * brake_delta
-	# Rolling resistance / bearing drag, so a car in the air does not spin forever.
-	omega -= omega * spec.bearing_drag * delta
-	w["omega"] = clampf(omega, -400.0, 400.0)
-
-
-func _steer_lock() -> float:
-	# Full lock at parking speed, tapering to roughly a third at high speed so the
-	# car is not twitchy at 140 km/h.
-	var t: float = clampf(speed_mps / 32.0, 0.0, 1.0)
-	return lerpf(1.0, 0.32, t * t)
-
-
-# ---------------------------------------------------------------------- aero
-func _apply_aero() -> void:
-	var v := linear_velocity
-	var speed := v.length()
-	if speed < 0.5:
+func _apply_downforce() -> void:
+	if speed_mps < 0.5:
 		extra_grip = 0.0
 		return
-	apply_force(-v.normalized() * (0.5 * AIR_DENSITY * spec.drag_area * spec.drag_coefficient * speed * speed), Vector3.ZERO)
+	# Downforce adds load, which adds grip, in the fast corners. GEVP models drag
+	# but not this.
+	var df: float = 0.5 * CarSpec.AIR_DENSITY * spec.lift_area * spec.downforce_coefficient * speed_mps * speed_mps
+	apply_force(Vector3.DOWN * df, Vector3(0.0, 0.5, 0.0))
+	extra_grip = df / (spec.mass * G)
 
-	# Downforce adds load, which adds grip, in the fast corners.
-	var df: float = 0.5 * AIR_DENSITY * spec.lift_area * spec.downforce_coefficient * speed * speed
-	if df > 1.0:
-		apply_force(Vector3.DOWN * df, Vector3(0.0, 0.5, 0.0))
-		extra_grip = df / (mass * G)
+
+func _update_telemetry() -> void:
+	speed_mps = linear_velocity.length()
+	speed_kph = speed_mps * 3.6
+	wheels_on_ground = get_wheel_contact_count()
+	if speed_mps > 1.0:
+		slip_angle_body = atan2(linear_velocity.dot(right()), maxf(absf(linear_velocity.dot(forward())), 0.8))
 	else:
-		extra_grip = 0.0
-
-
-func power_to_weight() -> float:
-	return spec.peak_power_kw() / (spec.mass / 1000.0)
+		slip_angle_body = 0.0

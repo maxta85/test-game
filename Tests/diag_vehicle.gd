@@ -46,9 +46,9 @@ func _initialize() -> void:
 			continue
 		var fl: Dictionary = car.get_wheel("FL")
 		var rr: Dictionary = car.get_wheel("RR")
-		print("t=%3d kph=%6.1f z=%7.1f gear=%d rpm=%6.0f torque=%6.0f shift=%.2f | onG=%d FL load=%7.1f sr=%6.2f sa=%6.2f fx=%8.1f | RR omega=%7.1f sr=%6.2f fx=%8.1f" % [
+		print("t=%3d kph=%6.1f z=%7.1f gear=%d rpm=%6.0f torque=%6.0f shifting=%s | onG=%d FL load=%7.1f sr=%6.2f sa=%6.2f fx=%8.1f | RR omega=%7.1f sr=%6.2f fx=%8.1f" % [
 			i, car.speed_kph, car.global_position.z, car.current_gear, car.engine_rpm,
-			car.engine_torque, car.shift_timer, car.wheels_on_ground,
+			car.engine_torque, car.is_shifting, car.wheels_on_ground,
 			fl["load"], fl["slip_ratio"], fl["slip_angle"], fl["fx"],
 			rr["omega"], rr["slip_ratio"], rr["fx"]])
 	print("RESULT 0-100 = %.2f s   distance_at_end=%.1f m  final_kph=%.1f" % [t100, dist, car.speed_kph])
