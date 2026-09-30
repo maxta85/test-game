@@ -78,6 +78,7 @@ func run(t: TestHarness) -> void:
 	await _stability(t)
 	await _spec_numbers(t)
 	await _exterior(t)
+	await _grid_hold_parks_the_car(t)
 
 
 ## The garage stat card is only as honest as `zero_to_hundred()`. It used to be an
@@ -393,4 +394,81 @@ func _stability(t: TestHarness) -> void:
 		"car stays upright under power")
 	t.between(car.engine_rpm, 0.0, car.spec.redline * 1.05, "rev limiter holds")
 	t.between(absf(car.global_position.x), 0.0, 20.0, "car does not wander off the road in a straight line")
+
+
+## A race holds every car on its grid slot for the whole countdown by
+## re-placing it each frame. On a rigid body, re-placing without clearing
+## velocity is not a hold - it is a teleport that keeps integrating, and the car
+## picks up speed while parked.
+##
+## The place that has to get this right is `CarBody.reset_to`, because that is
+## the single setter every grid hold funnels through: `RaceEntrant` routes the
+## director's `position` write to it and nothing else. One guard there beats a
+## guard per caller, so that is where the property is pinned. Deleting the two
+## lines in `reset_to` used to fail nothing at all.
+func _grid_hold_parks_the_car(t: TestHarness) -> void:
+	# The guard itself, before anything indirect depends on it.
+	var probe := make_world(t)
+	var pcar := spawn(probe, "kairo_s13")
+	await t.ticks(10)
+	pcar.linear_velocity = Vector3(11.0, 0.0, -7.0)
+	pcar.angular_velocity = Vector3(0.0, 4.0, 0.0)
+	pcar.reset_to(Vector3(0, 0.4, 0), Vector3.ZERO)
+	t.near(pcar.linear_velocity.length(), 0.0, 0.001,
+		"reset_to stops the car dead (%.3f m/s)" % pcar.linear_velocity.length())
+	t.near(pcar.angular_velocity.length(), 0.0, 0.001,
+		"reset_to stops the car rotating (%.3f rad/s)" % pcar.angular_velocity.length())
+	await t.drop(probe)
+
+	# And then in play: a real CarBody behind a real RaceEntrant, held by a real
+	# RaceDirector for the whole countdown, in the same per-frame order the game
+	# loop uses (sync, then tick).
+	var world := make_world(t)
+	var car := spawn(world, "kairo_s13")
+	await t.ticks(10)
+	var g := RoadGraph.new()
+	g.build([{
+		"name": "GRID HOLD LOOP", "class": RoadGraph.RoadClass.HIGHWAY,
+		"points": [Vector2(-160, -160), Vector2(160, -160), Vector2(160, 160),
+			Vector2(-160, 160), Vector2(-160, -160)],
+	}])
+	var d := RaceDef.new()
+	d.id = "grid_hold"
+	d.display_name = "Grid Hold"
+	d.kind = RaceDef.Kind.CIRCUIT
+	d.path = [0, 1, 2, 3]
+	d.closed = true
+	d.laps = 1
+	var dr := RaceDirector.new()
+	var e := RaceEntrant.new(car)
+	if not (dr.try_enter(d) and dr.start(d, g, [e])):
+		t.ok(false, "a race director put a real car on a real grid")
+		await t.drop(world)
+		return
+
+	var peak := 0.0          # worst speed seen while the lights were still on
+	var lateral := 0.0       # and of that, how much was along the ground
+	var at_go := 0.0
+	var go_frame := -1
+	for i in int(RaceDirector.COUNTDOWN_TIME * 60.0) + 36:
+		e.sync()
+		dr.tick(1.0 / 60.0)
+		await t.ticks(1)
+		if dr.state_name() == "countdown":
+			peak = maxf(peak, car.speed_kph)
+			lateral = maxf(lateral, Vector2(car.linear_velocity.x, car.linear_velocity.z).length() * 3.6)
+		elif go_frame < 0:
+			go_frame = i
+			at_go = car.speed_kph
+
+	t.ok(go_frame > 0, "the countdown ran and then went green")
+	t.between(peak, 0.0, 12.0,
+		"a car held on its grid slot never builds speed (worst %.2f km/h)" % peak)
+	t.between(lateral, 0.0, 2.0,
+		"and never slides off it sideways (worst %.3f km/h)" % lateral)
+	t.between(at_go, 0.0, 5.0,
+		"lights out starts from a standstill (%.3f km/h)" % at_go)
+	t.near(Vector2(car.global_position.x, car.global_position.z)
+		.distance_to(Vector2(dr.entrants[0].position.x, dr.entrants[0].position.z)),
+		0.0, 0.5, "the car is still on its grid slot when the lights go out")
 	await t.drop(world)
