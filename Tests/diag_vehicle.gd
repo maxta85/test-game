@@ -35,14 +35,19 @@ func _initialize() -> void:
 	var t100 := -1.0
 	var dist := 0.0
 
-	for i in n:
+	# `n` is in 60 Hz frames, so scale the loop to the project's actual physics rate
+	# and report seconds against that same rate.
+	var hz := float(Engine.physics_ticks_per_second)
+	var second := int(hz)
+	var steps := int(round(n * hz / 60.0))
+	for i in steps:
 		car.auto_shift()
 		await physics_frame
 		if t100 < 0.0 and car.speed_kph >= 100.0:
-			t100 = float(i) / 60.0
-		if i % 60 == 0:
-			print("   t=%3ds kph=%6.1f gear=%d rpm=%6.0f z=%7.1f" % [i/60, car.speed_kph, car.current_gear, car.engine_rpm, car.global_position.z])
-		if i % 30 != 0 and car.speed_kph < 100.0:
+			t100 = float(i) / hz
+		if i % second == 0:
+			print("   t=%3ds kph=%6.1f gear=%d rpm=%6.0f z=%7.1f" % [i/hz, car.speed_kph, car.current_gear, car.engine_rpm, car.global_position.z])
+		if i % int(hz / 2.0) != 0 and car.speed_kph < 100.0:
 			continue
 		var fl: Dictionary = car.get_wheel("FL")
 		var rr: Dictionary = car.get_wheel("RR")
