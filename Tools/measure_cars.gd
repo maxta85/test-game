@@ -1,85 +1,54 @@
 extends SceneTree
-## Measure every car glb: true world-space AABB, mesh count, vertex count,
-## whether textures survived the export.
-## Run: ./run.sh --script res://Tools/measure_cars.gd
-
-var lo := Vector3(INF, INF, INF)
-var hi := Vector3(-INF, -INF, -INF)
-var meshes := 0
-var verts := 0
-var mat_slots := 0
-var textured := 0
+## Print the measurement of every car glb in the repo: world-space AABB, mesh
+## and vertex counts, how many meshes kept their textures, and the scale and
+## pivot that Tools/fit_cars.gd would apply.
+##
+## Run: /home/coder/tools/godot --headless --path . --script res://Tools/measure_cars.gd
+## (run.sh eats --script, so call the binary directly.)
+##
+## The walk itself is CarRoster.measure() / CarRoster.fitted() - the same code
+## Tests/test_roster.gd uses, so a number printed here is a number they agree
+## with. That sharing is the point: the fit numbers used to live only in a
+## generated file, which is exactly the place a wrong number hides.
+##
+## Known ceiling, not measured here: which end of each model is the nose.
+## Nothing in a glb records it. A height profile along the length was tried and
+## is not decisive - both ends of a car are bumpers, and a boot lid and a bonnet
+## differ by about the same amount as the front and rear overhangs do. Settling
+## it costs one render: instantiate each fitted model at the origin with a side
+## camera and look, which is a scene this repo does not have a home for yet. A
+## wrong answer is a 180-degree spin on every car, so it is a real risk, and it
+## is not a risk worth guessing at.
 
 
 func _initialize() -> void:
-	for f in _car_files():
-		_measure("res://assets/cars/" + f)
+	for stem in CarRoster.files_on_disk():
+		_measure(stem)
 	quit()
 
 
-func _car_files() -> Array:
-	var d := DirAccess.open("res://assets/cars")
-	if d == null:
-		return []
-	var out: Array = []
-	for f in d.get_files():
-		if f.ends_with(".glb"):
-			out.append(f)
-	out.sort()
-	return out
-
-
-func _measure(path: String) -> void:
-	lo = Vector3(INF, INF, INF)
-	hi = Vector3(-INF, -INF, -INF)
-	meshes = 0
-	verts = 0
-	mat_slots = 0
-	textured = 0
-
-	var doc := GLTFDocument.new()
-	var st := GLTFState.new()
-	if doc.append_from_file(path, st) != OK:
-		print("%-18s LOAD FAILED" % path.get_file())
+func _measure(stem: String) -> void:
+	var m: Dictionary = CarRoster.measure(stem, true)
+	if not m["ok"]:
+		print("%-16s %s" % [stem, String(m["reason"])])
 		return
-	var root: Node = doc.generate_scene(st)
-	if root == null:
-		print("%-18s NO SCENE" % path.get_file())
+	var lo: Vector3 = m["min"]
+	var raw: Vector3 = m["size"]
+	var row: String = "%-16s %s" % [
+		stem,
+		"car=" + (String(CarRoster.MODELS[stem]["car"]) if stem in CarRoster.MODELS else "NOT IN ROSTER"),
+	]
+	row += "  meshes=%-4d verts=%-8d textured=%-3d/%-4d" % [
+		int(m["meshes"]), int(m["verts"]), int(m["textured"]), int(m["meshes"])]
+	row += "  min=(%8.2f,%8.2f,%8.2f)  raw=(%.3f, %.3f, %.3f)" % [
+		lo.x, lo.y, lo.z, raw.x, raw.y, raw.z]
+	print(row)
+
+	var f: Dictionary = CarRoster.fitted(stem) if stem in CarRoster.MODELS else {"ok": false}
+	if not f["ok"]:
+		print("%-16s   no fit" % [""])
 		return
-	get_root().add_child(root)
-	_walk(root)
-
-	print("%-18s meshes=%-4d slots=%-4d verts=%-8d textured=%d/%d" % [
-		path.get_file(), meshes, mat_slots, verts, textured, meshes])
-	if lo.x < INF:
-		var d2: Vector3 = hi - lo
-		print("%-18s   min=(%8.2f,%8.2f,%8.2f)  size=(%.2f, %.2f, %.2f)" % [
-			"", lo.x, lo.y, lo.z, d2.x, d2.y, d2.z])
-	get_root().remove_child(root)
-	root.free()
-
-
-func _walk(n: Node) -> void:
-	if n is MeshInstance3D:
-		var mi := n as MeshInstance3D
-		var m := mi.mesh
-		if m == null:
-			return
-		meshes += 1
-		var sc := m.get_surface_count()
-		mat_slots += sc
-		if sc > 0:
-			var mt := m.surface_get_material(0) as BaseMaterial3D
-			if mt != null and mt.albedo_texture != null:
-				textured += 1
-			var arr := m.surface_get_arrays(0)
-			if arr[Mesh.ARRAY_VERTEX] != null:
-				verts += (arr[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
-		var xf: Transform3D = mi.global_transform
-		var ab: AABB = mi.get_aabb()
-		for i in 8:
-			var c: Vector3 = xf * ab.get_endpoint(i)
-			lo = Vector3(minf(lo.x, c.x), minf(lo.y, c.y), minf(lo.z, c.z))
-			hi = Vector3(maxf(hi.x, c.x), maxf(hi.y, c.y), maxf(hi.z, c.z))
-	for c in n.get_children():
-		_walk(c)
+	var out: Vector3 = f["size"]
+	print("%-16s   scale=%-10.6f -> %6.3f L x %6.3f W x %6.3f H m   offset=(%6.3f, %6.3f, %6.3f)" % [
+		"", float(f["scale"]), out.z, out.x, out.y,
+		f["offset"].x, f["offset"].y, f["offset"].z])
