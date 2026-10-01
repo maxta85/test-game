@@ -1,6 +1,12 @@
 # Godot
 .godot/
 .import/
+# Godot 4 writes a `<file>.import` sidecar next to every imported asset holding
+# the generated .ctex path and import settings. It is regenerated on every
+# machine on first open, and this repo has never tracked one - 157 of them were
+# sitting untracked in assets/cars/ from the car-import work. The `.import/`
+# rule above is the Godot 3 equivalent and does not cover these.
+*.import
 *.translation
 
 # Local captures and exports
