@@ -940,10 +940,12 @@ func _sample(car: Node, phase: String, dt: float) -> void:
 	max_gear = maxi(max_gear, int(car.current_gear))
 	max_slip = maxf(max_slip, absf(float(car.slip_angle_body)))
 	min_wheels_ground = mini(min_wheels_ground, int(car.wheels_on_ground))
+	var spin_now := 0.0
 	for wn in ["FL", "FR", "RL", "RR"]:
 		var w: Dictionary = car.get_wheel(wn)
 		if w.has("spin_vis"):
-			max_spin = maxf(max_spin, absf(float(w["spin_vis"])))
+			spin_now = maxf(spin_now, absf(float(w["spin_vis"])))
+	max_spin = maxf(max_spin, spin_now)
 	# Bounds are per phase, so the per-phase figures have to be accumulated as the
 	# drive runs - a report-time maximum cannot tell which phase a peak belongs
 	# to. Forward is the car's own -Z, sideways its own +X, taken from an
@@ -953,9 +955,12 @@ func _sample(car: Node, phase: String, dt: float) -> void:
 	phase_slip[phase] = maxf(float(phase_slip.get(phase, 0.0)), absf(float(car.slip_angle_body)))
 	phase_forward[phase] = float(phase_forward.get(phase, 0.0)) + absf(vel.dot(-body_basis.z)) * dt
 	phase_sideways[phase] = float(phase_sideways.get(phase, 0.0)) + absf(vel.dot(body_basis.x)) * dt
-	log.append("%.2f\t%s\tspd=%.1f\tgear=%d\trpm=%.0f\tslip=%.3f\tspin=%.2f\tpos=%.1f,%.1f\tground=%d" % [
+	# One bare value per column, matching the header exactly. Labels inside the
+	# fields ("spd=0.0") meant every consumer had to strip them, and the x/z pair
+	# was fused into one field, so nothing could parse the file as the TSV it is.
+	log.append("%.2f\t%s\t%.1f\t%d\t%.0f\t%.3f\t%.2f\t%.1f\t%.1f\t%d" % [
 		elapsed, phase, float(car.speed_kph), int(car.current_gear),
-		float(car.engine_rpm), float(car.slip_angle_body), max_spin,
+		float(car.engine_rpm), float(car.slip_angle_body), spin_now,
 		car.global_position.x, car.global_position.z, int(car.wheels_on_ground),
 	])
 
