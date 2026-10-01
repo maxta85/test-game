@@ -11,7 +11,6 @@ extends RefCounted
 const ALL := {
 	"supra_mk4": {
 		"scale": 0.992817,
-		"rot_deg": Vector3(-0.0, 0.0, 0.0),
 		"offset": Vector3(-0.0000, 0.1352, -0.0109),
 		"note": "MK4 A80",
 		"verts": 183723,
@@ -19,18 +18,16 @@ const ALL := {
 		"usable": true,
 	},
 	"silvia_s13": {
-		"scale": 1.012533,
-		"rot_deg": Vector3(-0.0, 0.0, 0.0),
-		"offset": Vector3(-0.0016, 0.0053, 0.0605),
+		"scale": 1.011414,
+		"offset": Vector3(-0.0016, 0.0053, 0.0604),
 		"note": "S13",
 		"verts": 41729,
 		"textured": 11,
 		"usable": true,
 	},
 	"silvia_s15": {
-		"scale": 0.005908,
-		"rot_deg": Vector3(-0.0, 0.0, 0.0),
-		"offset": Vector3(-1.0222, -0.0079, -0.8300),
+		"scale": 0.005778,
+		"offset": Vector3(-0.9998, -0.0077, -0.8118),
 		"note": "S15",
 		"verts": 282093,
 		"textured": 114,
@@ -38,7 +35,6 @@ const ALL := {
 	},
 	"wrx_gc8": {
 		"scale": 0.251578,
-		"rot_deg": Vector3(-0.0, 0.0, 0.0),
 		"offset": Vector3(3.8391, 0.0192, 3.1263),
 		"note": "GC8 blobeye",
 		"verts": 137150,
@@ -46,8 +42,7 @@ const ALL := {
 		"usable": true,
 	},
 	"evo_v": {
-		"scale": 99.539343,
-		"rot_deg": Vector3(-0.0, 0.0, 0.0),
+		"scale": 99.423600,
 		"offset": Vector3(-0.0000, 0.0225, 0.0069),
 		"note": "CP9A, Evo6 body",
 		"verts": 72460,

@@ -9,11 +9,21 @@ extends SceneTree
 ## source. A uniform scale plus a rotation and a pivot is enough, and it is six
 ## numbers you can read and argue with.
 
-## length_axis: which local axis the uploader put the car's length on.
-## z_up: true when the uploader used Z as the up axis (Blender-style exports).
-## target_length: real-world length in metres, from the published spec.
-## Godot's forward is -Z, so a Z-up model needs -90 deg about X: that sends the
-## model's +Y (its nose) to -Z and its +Z (its roof) to +Y. No extra yaw needed.
+## Each entry is the car's published real-world figure in metres. The fitter
+## normalises the model to `length`, then CHECKS all three axes against the spec
+## and marks the car unusable if one is off:
+##   w_mirrors is what the bounding box will actually read, not the body width -
+##   a scan's box includes the mirrors, so body-only width never matches.
+##   wheelbase is recorded for the handover but is NOT a fit concern: the scans
+##   have their wheels baked in and cannot rotate, so wheelbase lives in CarSpec
+##   and drives physics only.
+##
+## No rotation is emitted. glTF is Y-up by specification and Godot is Y-up, so a
+## well-authored glb needs none; the Z-up branch that used to live here was
+## papering over malformed Blender exports which have since been re-exported.
+## Length is taken as the longest horizontal axis, which for a car is always
+## nose-to-tail, so there is no per-model axis to get wrong.
+##
 ## The five JDM cars that are actually in the game. au_falcon and vt_commodore
 ## were cut: no CarDB id referenced either, and both are off-brief for a JDM
 ## drift game set in Manunda. au_falcon was dead weight regardless - zero
@@ -21,12 +31,20 @@ extends SceneTree
 ## Recover them with `git checkout <rev> -- assets/cars/<name>.glb` if the
 ## decision is ever revisited.
 const CARS := {
-	"supra_mk4":    {"z_up": false, "length_axis": "z", "target_length": 4.514, "note": "MK4 A80"},
-	"silvia_s13":   {"z_up": false, "length_axis": "z", "target_length": 4.525, "note": "S13"},
-	"silvia_s15":   {"z_up": false, "length_axis": "z", "target_length": 4.545, "note": "S15"},
-	"wrx_gc8":      {"z_up": false, "length_axis": "z", "target_length": 4.345, "note": "GC8 blobeye"},
-	"evo_v":        {"z_up": false, "length_axis": "z", "target_length": 4.300, "note": "CP9A, Evo6 body"},
+	"supra_mk4":  {"length": 4.514, "w_mirrors": 2.010, "height": 1.290, "wheelbase": 2.550, "note": "MK4 A80"},
+	"silvia_s13": {"length": 4.520, "w_mirrors": 1.945, "height": 1.290, "wheelbase": 2.475, "note": "S13"},
+	"silvia_s15": {"length": 4.445, "w_mirrors": 1.945, "height": 1.300, "wheelbase": 2.525, "note": "S15"},
+	"wrx_gc8":    {"length": 4.345, "w_mirrors": 1.930, "height": 1.400, "wheelbase": 2.520, "note": "GC8 blobeye"},
+	"evo_v":      {"length": 4.295, "w_mirrors": 1.940, "height": 1.360, "wheelbase": 2.510, "note": "CP9A, Evo6 body"},
 }
+
+## How far a measured axis may sit from its published figure before the model
+## is rejected. Scans carry real-world variance - ride height, a slightly
+## different trim - so this is a sanity band, not a tolerance to engineer to.
+const TOL_LEN := 0.30
+const TOL_W := 0.25
+const TOL_H := 0.25
+
 
 var lo := Vector3(INF, INF, INF)
 var hi := Vector3(-INF, -INF, -INF)
@@ -75,22 +93,25 @@ func _fit(cid: String) -> Dictionary:
 		return {}
 
 	var size: Vector3 = hi - lo
-	var axis: String = cfg["length_axis"]
-	var measured: float = size[axis]
-	if measured <= 0.0:
+
+	# Normalise on length, and length only. Scaling to width instead would shrink
+	# the body, because most of these have mirrors in the bounding box and the
+	# CarSpec body widths do not. The resulting `scale` looks alarming next to the
+	# others - 0.0059 for the S15, 99.5 for the Evo - and that is fine: it is
+	# only ever the product `scale * measured` that matters, and the sources are
+	# authored in different units (the S15 arrives in centimetres, the Evo in
+	# micrometres). What is checked is the product, never the scale.
+	#
+	# The longest horizontal axis is the nose-to-tail one, so there is no
+	# per-model axis to get wrong. Height is never longer than length for a car,
+	# which is what makes this safe.
+	var longest: float = maxf(size.x, size.z)
+	if longest <= 0.0:
 		print("%-14s BAD AXIS" % cid)
 		return {}
+	var s: float = float(cfg["length"]) / longest
 
-	# Uniform scale from length only. Scaling to width instead would shrink the
-	# body, because most of these have mirrors in the bounding box and the
-	# CarSpec widths do not.
-	var s: float = float(cfg["target_length"]) / measured
-
-	var basis := Basis.IDENTITY
-	if cfg["z_up"]:
-		basis = Basis(Vector3.RIGHT, -PI / 2.0)
-
-	# Pivot: after the basis, drop the car so its bounding box sits on y=0 and is
+	# Pivot: drop the car so its bounding box sits on y=0 and is
 	# centred in x and z. The origin is otherwise wherever the uploader left it,
 	# which for the WRX was 3.79 above ground.
 	#
@@ -98,30 +119,34 @@ func _fit(cid: String) -> Dictionary:
 	# model. Computing it in the uploader's units and handing it over unscaled put
 	# the Supra 39 m underground, because its source is 448 units long.
 	var t := Vector3(
-		-((basis * lo).x + (basis * hi).x) * 0.5,
-		-(basis * lo).y,
-		-((basis * lo).z + (basis * hi).z) * 0.5
+		-(lo.x + hi.x) * 0.5,
+		-lo.y,
+		-(lo.z + hi.z) * 0.5
 	) * s
 
 	var out_size: Vector3 = size * s
-	print("%-14s scale=%.6f  verts=%-8d meshes=%-4d tex=%d/%d  -> %.2f x %.2f x %.2f m" % [
-		cid, s, verts, meshes, textured, meshes,
-		out_size.y, out_size.x, out_size.z])
+	# Measured in the frame the game will use: Godot is Y-up, the car's length
+	# runs along Z.
+	var got := Vector3(out_size.z, out_size.x, out_size.y)
+	var want := Vector3(float(cfg["length"]), float(cfg["w_mirrors"]), float(cfg["height"]))
+	var deltas := got - want
+	var axis_ok: bool = absf(deltas.x) <= TOL_LEN and absf(deltas.y) <= TOL_W and absf(deltas.z) <= TOL_H
+	print("%-14s scale=%9.6f  L%.3f/%.3f W%.3f/%.3f H%.3f/%.3f  WB(spec)%.3f  %s" % [
+		cid, s,
+		got.x, want.x, got.y, want.y, got.z, want.z, float(cfg["wheelbase"]),
+		"OK" if axis_ok else "OFF-SPEC L%+.3f W%+.3f H%+.3f" % [deltas.x, deltas.y, deltas.z]])
 
-	# A model that measures to a speck or a hangar is not usable, and CarVisual
-	# falling back to the procedural box is a far better failure than an
-	# invisible car. Texture count alone did not catch this: three cars were
-	# fully textured while rendering 2 cm across or 3 m underground.
-	var car_sized: bool = out_size.x > 1.0 and out_size.x < 2.6 \
-		and out_size.y > 0.9 and out_size.y < 2.2 \
-		and out_size.z > 3.0 and out_size.z < 6.0
-	if textured > 0 and not car_sized:
-		printerr("%-14s NOT CAR SIZED %.2f x %.2f x %.2f m - marked unusable" % [
-			cid, out_size.x, out_size.y, out_size.z])
+	# A model that measures off its published spec is not usable, and CarVisual
+	# falling back to the procedural box is a far better failure than a car that
+	# is the wrong size or 3 m underground. Texture count alone did not catch
+	# this: three cars were fully textured while rendering 2 cm across.
+	if textured > 0 and not axis_ok:
+		printerr("%-14s OFF REAL-WORLD SPEC (L%.3f W%.3f H%.3f vs %.3f/%.3f/%.3f) - marked unusable" % [
+			cid, got.x, got.y, got.z, want.x, want.y, want.z])
 	return {
-		"id": cid, "note": cfg["note"], "scale": s, "basis": basis,
+		"id": cid, "note": cfg["note"], "scale": s,
 		"offset": t, "verts": verts, "meshes": meshes, "textured": textured,
-		"ok": textured > 0 and car_sized,
+		"ok": textured > 0 and axis_ok,
 	}
 
 
@@ -142,11 +167,8 @@ func _write(rows: Array) -> void:
 	f.store_line("")
 	f.store_line("const ALL := {")
 	for r in rows:
-		var b: Basis = r["basis"]
-		var ax: Vector3 = b.get_euler()
 		f.store_line("\t\"%s\": {" % r["id"])
 		f.store_line("\t\t\"scale\": %.6f," % r["scale"])
-		f.store_line("\t\t\"rot_deg\": Vector3(%.1f, %.1f, %.1f)," % [rad_to_deg(ax.x), rad_to_deg(ax.y), rad_to_deg(ax.z)])
 		f.store_line("\t\t\"offset\": Vector3(%.4f, %.4f, %.4f)," % [r["offset"].x, r["offset"].y, r["offset"].z])
 		f.store_line("\t\t\"note\": \"%s\"," % r["note"])
 		f.store_line("\t\t\"verts\": %d," % r["verts"])

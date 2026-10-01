@@ -116,17 +116,16 @@ func _build_model() -> bool:
 	if scene == null:
 		return false
 
-	var deg: Vector3 = fit["rot_deg"]
+	# glTF is Y-up and Godot is Y-up, so the fit is a uniform scale and a pivot.
+	# There is no rotation to apply - see the note in Tools/fit_cars.gd.
 	var s: float = float(fit["scale"])
-	var basis := Basis.from_euler(Vector3(deg_to_rad(deg.x), deg_to_rad(deg.y), deg_to_rad(deg.z)))
-	basis = basis.scaled(Vector3.ONE * s)
 
 	var holder := Node3D.new()
 	holder.name = "Model"
 	# The car's origin sits at hub height rather than on the ground, so a model
 	# fitted to stand on y=0 has to be lifted by a tyre radius or it sinks.
 	holder.transform = Transform3D(
-		basis,
+		Basis.IDENTITY.scaled(Vector3.ONE * s),
 		Vector3(fit["offset"]) + Vector3(0.0, spec.tyre_radius, 0.0)
 	)
 	add_child(holder)
