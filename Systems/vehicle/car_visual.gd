@@ -64,6 +64,37 @@ func build(body_spec: CarSpec) -> void:
 	_build_shell()
 	_build_wheels()
 	_build_lights()
+	_build_model()
+
+
+## Swaps the boxes for the real car, if this spec is paired with one. The model
+## carries its own shell AND its own wheels, so the procedural exterior is
+## hidden rather than left inside it - two sets of wheels at two different
+## heights is the one thing that cannot look right.
+##
+## The imported wheels do not steer or roll; the rig built above still runs off
+## the suspension data but is hidden. Rigging the glb's wheel nodes is the next
+## job, not this one.
+func _build_model() -> void:
+	var model_id: String = CarFit.model_for(spec.id)
+	if model_id == "":
+		return
+	var path: String = "%s/%s.glb" % [CarFit.DIR, model_id]
+	if not ResourceLoader.exists(path):
+		push_warning("no car model at %s" % path)
+		return
+	# Hide the boxes before adding the model, not after: a `visible = false`
+	# sweep over every child would take the new model with it.
+	for child in get_children():
+		if child != _lights:
+			(child as Node3D).visible = false
+
+	var model: Node3D = (load(path) as PackedScene).instantiate() as Node3D
+	if model == null:
+		return
+	model.name = "Model"
+	model.transform = CarFit.transform_for(model_id, spec.tyre_radius)
+	add_child(model)
 
 
 func _build_shell() -> void:
