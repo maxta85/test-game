@@ -128,13 +128,18 @@ func _sample(car: Node, phase: String) -> void:
 	max_gear = maxi(max_gear, int(car.current_gear))
 	max_slip = maxf(max_slip, absf(float(car.slip_angle_body)))
 	min_wheels_ground = mini(min_wheels_ground, int(car.wheels_on_ground))
+	var spin_now := 0.0
 	for wn in ["FL", "FR", "RL", "RR"]:
 		var w: Dictionary = car.get_wheel(wn)
 		if w.has("spin_vis"):
-			max_spin = maxf(max_spin, absf(float(w["spin_vis"])))
-	log.append("%.2f\t%s\tspd=%.1f\tgear=%d\trpm=%.0f\tslip=%.3f\tspin=%.2f\tpos=%.1f,%.1f\tground=%d" % [
+			spin_now = maxf(spin_now, absf(float(w["spin_vis"])))
+	max_spin = maxf(max_spin, spin_now)
+	# One bare value per column, matching the header exactly. Labels inside the
+	# fields ("spd=0.0") meant every consumer had to strip them, and the x/z pair
+	# was fused into one field, so nothing could parse the file as the TSV it is.
+	log.append("%.2f\t%s\t%.1f\t%d\t%.0f\t%.3f\t%.2f\t%.1f\t%.1f\t%d" % [
 		elapsed, phase, float(car.speed_kph), int(car.current_gear),
-		float(car.engine_rpm), float(car.slip_angle_body), max_spin,
+		float(car.engine_rpm), float(car.slip_angle_body), spin_now,
 		car.global_position.x, car.global_position.z, int(car.wheels_on_ground),
 	])
 

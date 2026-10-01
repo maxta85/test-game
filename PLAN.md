@@ -17,6 +17,19 @@ here. Live state: `bash ~/kilo-fleet/state.sh` (returns in ~3s).
 
 ## The playtest harness (the fix for the above)
 
+**One command: `./playtest.sh`.** It syncs to the renderbox, drives the real game
+on that box's GPU, fetches the frames into `shots/pt/`, blank-checks each one, and
+prints the verdict block. `--see` additionally asks a vision model what is in the
+frames. `./verify_playtest.sh` proves the harness has not been downgraded again.
+Full description and the traps it guards against: `docs/testing/playtest.md`.
+
+    ./playtest.sh --see "which end of the car faces the camera?"
+
+Run it backgrounded (`nohup ./playtest.sh &`) and read the log on a later turn —
+rule 1 above. Then `read shots/pt/playtest_launch_10.png` to actually see it.
+
+### The parts, if you need them individually
+
 `Tools/playtest.gd` + `Tools/playtest.tscn` boots the real `Game/main.tscn`, starts
 a race, applies scripted throttle/steer/handbrake over five phases, writes
 `shots/playtest_*.png`, prints a `PLAYTEST VERDICT` block (travel along
