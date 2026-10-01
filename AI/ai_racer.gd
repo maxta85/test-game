@@ -97,6 +97,15 @@ var _found_rivals := false
 
 func _ready() -> void:
 	_rng.seed = rng_seed
+	# Run the driver before the car, not after it. Every caller adds the CarBody
+	# first and the driver second (Game/main.gd, Tests/test_ai.gd,
+	# Tests/test_integration.gd), and with both on the default physics priority
+	# Godot processes them in tree order - so the car spends each step building
+	# its tyres from the steering the driver asked for last step. That is a whole
+	# step of lag on the loop whose only job is lateral tracking, and the pure
+	# pursuit gain is aggressive enough that the lag is the whole difference
+	# between holding a straight line and weaving off it.
+	set_physics_process_priority(-1)
 
 
 func _physics_process(delta: float) -> void:
@@ -238,7 +247,11 @@ func _read_traffic(delta: float) -> void:
 		if not is_instance_valid(r):
 			continue
 		var d: float = _gap_to(r)
-		if d > 0.0 and d < PASS_RANGE:
+		# Ahead of us or level with us: a car abeam has no longitudinal gap at
+		# all, and excluding it let the driver read the tarmac the car was
+		# sitting on as a clear pass lane. Two cars abreast is the case where
+		# there is no gap, and neither of them has a positive gap.
+		if d >= 0.0 and d < PASS_RANGE:
 			# Only cars genuinely in front, and only ones actually on the road we
 			# are on: a fixed few metres is a car in the next lane on a wide street
 			# and a car squarely in the way on a back street.
