@@ -4,71 +4,75 @@ extends RefCounted
 ##
 ## How to bring an imported car model to real-world scale and Godot axes.
 ## The glb files themselves are untouched downloads; this is the transform
-## that makes them sit on the ground at the right size.
+## that makes them sit on the ground at the right size, facing forward.
+##
+## rot_deg puts the roof on +Y and the NOSE on -Z, which is Godot's
+## forward. Checked by eye with Tools/car_faces.gd, not by a unit test:
+## every car here once shipped facing backwards and the suite was green.
 ##
 ## Apply as: node.transform = Transform3D(Basis(rot).scaled(Vector3.ONE * s), off)
 
 const ALL := {
 	"supra_mk4": {
-		"scale": 0.010076,
-		"rot_deg": Vector3(-90.0, -0.0, 0.0),
-		"offset": Vector3(-0.0000, 0.4033, -0.0448),
+		"scale": 1.037239,
+		"rot_deg": Vector3(-0.0, 180.0, 0.0),
+		"offset": Vector3(-0.0173, -0.0620, -0.0179),
 		"note": "MK4 A80",
-		"verts": 183723,
+		"verts": 285875,
 		"textured": 14,
 		"usable": true,
 	},
 	"silvia_s13": {
-		"scale": 1.012533,
-		"rot_deg": Vector3(-0.0, 0.0, 0.0),
-		"offset": Vector3(-0.0000, 0.3132, 0.0605),
+		"scale": 1.013674,
+		"rot_deg": Vector3(-0.0, 180.0, 0.0),
+		"offset": Vector3(-0.0000, 0.0026, -0.0580),
 		"note": "S13",
-		"verts": 41729,
+		"verts": 50957,
 		"textured": 11,
 		"usable": true,
 	},
 	"silvia_s15": {
-		"scale": 0.005908,
-		"rot_deg": Vector3(-0.0, 0.0, 0.0),
-		"offset": Vector3(-1.0222, -0.0079, -0.8300),
+		"scale": 0.006105,
+		"rot_deg": Vector3(-0.0, 180.0, 0.0),
+		"offset": Vector3(1.0563, -0.0604, 0.8626),
 		"note": "S15",
-		"verts": 282093,
+		"verts": 284153,
 		"textured": 114,
 		"usable": true,
 	},
 	"wrx_gc8": {
-		"scale": 0.251578,
-		"rot_deg": Vector3(-90.0, -0.0, 0.0),
-		"offset": Vector3(3.8391, 0.0192, 3.1263),
+		"scale": 0.253579,
+		"rot_deg": Vector3(-0.0, 0.0, 0.0),
+		"offset": Vector3(3.8696, -0.0559, 3.1634),
 		"note": "GC8 blobeye",
-		"verts": 137150,
+		"verts": 171433,
 		"textured": 57,
 		"usable": true,
 	},
 	"evo_v": {
-		"scale": 0.995393,
-		"rot_deg": Vector3(-0.0, 0.0, 0.0),
-		"offset": Vector3(-0.0000, 0.2970, 0.0069),
+		"scale": 100.948452,
+		"rot_deg": Vector3(-0.0, 180.0, 0.0),
+		"offset": Vector3(-0.0006, 0.0228, -0.0203),
 		"note": "CP9A, Evo6 body",
-		"verts": 72460,
+		"verts": 90164,
 		"textured": 85,
 		"usable": true,
 	},
 	"vt_commodore": {
 		"scale": 0.989728,
-		"rot_deg": Vector3(-90.0, -0.0, 0.0),
-		"offset": Vector3(-0.0000, 0.0772, 0.1998),
+		"rot_deg": Vector3(-0.0, 180.0, 0.0),
+		"offset": Vector3(-0.0000, -0.1548, -0.1998),
 		"note": "VT",
-		"verts": 39541,
+		"verts": 61327,
 		"textured": 14,
 		"usable": true,
 	},
 	"au_falcon": {
 		"scale": 0.010025,
-		"rot_deg": Vector3(-90.0, -0.0, 0.0),
-		"offset": Vector3(-0.0000, 2.3860, 0.6920),
+		"rot_deg": Vector3(-0.0, 180.0, 0.0),
+		"offset": Vector3(-0.0000, -0.0000, -0.0000),
 		"note": "UNUSABLE",
-		"verts": 1026571,
+		"verts": 1163130,
 		"textured": 0,
 		"usable": false,
 	},
