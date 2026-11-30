@@ -40,6 +40,26 @@ var max_gear := 0
 var min_wheels_ground := 99
 var samples := 0
 
+## The player smoke test above only ever looks at the car the player drives, so the
+## rival -- the one thing the AI is actually judged on -- was invisible to it. These
+## are the numbers the AI has to be measured on: how long a lap takes, and how much
+## of it happens off the tarmac.
+var rival: Node = null
+var rival_frames := 0
+var rival_off_frames := 0
+var rival_excursions := 0
+var rival_was_off := false
+var rival_max_over := 0.0
+var rival_max_lateral := 0.0
+var rival_lap_start := -1.0
+var rival_lap_time := -1.0
+var rival_started_off := 0.0
+var RIVAL_LAP_TIMEOUT := 240.0
+## A lap is minutes long, and every grab is a PNG write. Watching the player smoke
+## test every tenth frame is fine; watching a whole lap that way buries the run in
+## thousands of screenshots.
+var RIVAL_FRAME_EVERY := 180.0
+
 
 func _ready() -> void:
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(OUT_DIR))
@@ -74,6 +94,71 @@ func _start_race() -> void:
 	for i in 60:
 		await get_tree().process_frame
 	print("[playtest] race started, player car =", main.player_car != null)
+	if main._rivals.size() > 0:
+		rival = main._rivals[0]
+		print("[playtest] observing rival car =", rival.name)
+
+
+## One tick of rival bookkeeping. `over` is how many metres past the edge of the
+## tarmac the car is, so a car clipping a kerb reads ~0 and only real excursions
+## accumulate distance.
+func _sample_rival() -> void:
+	if rival == null or main.graph == null:
+		return
+	rival_frames += 1
+	var near: Dictionary = main.graph.nearest_road(rival.global_position)
+	if near.is_empty() or int(near["edge"]) < 0:
+		return
+	var lat := absf(float(near["lateral"]))
+	var half := float(main.graph.edges[int(near["edge"])]["width"]) * 0.5
+	var over := lat - half
+	rival_max_lateral = maxf(rival_max_lateral, lat)
+	if over > 0.5:
+		rival_off_frames += 1
+		rival_max_over = maxf(rival_max_over, over)
+		if not rival_was_off:
+			rival_excursions += 1
+			rival_was_off = true
+			if rival_excursions == 1:
+				rival_started_off = over
+	else:
+		rival_was_off = false
+
+
+## Hand the race back to the AI and time a full lap. The player parks on the racing
+## line with the brakes on so it does not interfere, and we watch the rival from the
+## lights to the flag.
+func _rival_race() -> void:
+	if rival == null:
+		print("[playtest] RIVAL: no rival car in the race, cannot measure the AI")
+		return
+	_hold({"brake": 1.0})
+	var start_laps: int = main.race.laps(1)
+	rival_lap_start = main.race.race_time
+	var frames := 0
+	var next_report := 0.0
+	next_frame_at = elapsed + RIVAL_FRAME_EVERY
+	print("[playtest] --- rival lap: AI driving, player parked ---")
+	while frames < int(RIVAL_LAP_TIMEOUT * 60.0):
+		await get_tree().process_frame
+		var dt := get_process_delta_time()
+		elapsed += dt
+		frames += 1
+		if elapsed >= next_frame_at:
+			next_frame_at = elapsed + RIVAL_FRAME_EVERY
+			await _grab("rival_%02d" % int(elapsed / RIVAL_FRAME_EVERY))
+		_sample_rival()
+		# A live trace, because "the AI never finishes the lap" is only
+		# diagnosable if you can see where it stops making progress.
+		if main.race.race_time >= next_report:
+			next_report = main.race.race_time + 5.0
+			print("[playtest]   t=%5.1fs lap=%d pos=%.0f,%.0f lat=%.1fm kph=%.0f off=%d" % [
+				main.race.race_time, main.race.laps(1),
+				rival.global_position.x, rival.global_position.z,
+				rival_max_lateral, float(rival.speed_kph), rival_off_frames])
+		if main.race.laps(1) > start_laps:
+			break
+	rival_lap_time = main.race.race_time - rival_lap_start
 
 
 func _hold(actions: Dictionary) -> void:
@@ -88,6 +173,8 @@ func _hold(actions: Dictionary) -> void:
 		Input.action_press("steer_left", absf(float(actions["steer"])))
 	if float(actions.get("handbrake", 0.0)) > 0.0:
 		Input.action_press("handbrake", float(actions["handbrake"]))
+	if float(actions.get("brake", 0.0)) > 0.0:
+		Input.action_press("brake", float(actions["brake"]))
 
 
 func _drive() -> void:
@@ -113,11 +200,13 @@ func _drive() -> void:
 			elapsed += dt
 			phase_t += dt
 			_sample(car, name_s)
+			_sample_rival()
 			if elapsed >= next_frame_at:
 				next_frame_at = elapsed + FRAME_EVERY
 				await _grab("%s_%02d" % [name_s, int(elapsed / FRAME_EVERY)])
 		_hold({})
 
+	await _rival_race()
 	_report(car)
 	get_tree().quit(0)
 
@@ -167,6 +256,18 @@ func _report(car: Node) -> void:
 	print("max body slip angle        : %.3f rad (%.1f deg)" % [max_slip, rad_to_deg(max_slip)])
 	print("min wheels on ground       : %d" % min_wheels_ground)
 
+	# The player checks above say nothing about the AI, so the rival gets its own
+	# verdict: a full lap driven by the AI, and how much of it was on the tarmac.
+	var pct_off := 100.0 * float(rival_off_frames) / float(maxi(rival_frames, 1))
+	print("")
+	print("RIVAL (AI) VERDICT   (%d samples)" % rival_frames)
+	print("  lap time, AI driving a full lap : %s" % (
+		"%.1f s" % rival_lap_time if rival_lap_time > 0.0 else "DID NOT FINISH A LAP"))
+	print("  off-road excursions (>0.5 m past the edge) : %d" % rival_excursions)
+	print("  off-road samples                 : %d of %d (%.1f%%)" % [rival_off_frames, rival_frames, pct_off])
+	print("  worst excursion past the tarmac  : %.1f m" % rival_max_over)
+	print("  farthest from any road centreline : %.1f m" % rival_max_lateral)
+
 	var fails: Array[String] = []
 	if along <= 1.0:
 		fails.append("CAR NOT TRAVELLING FORWARD (%.1f m) - model is backwards or input is inverted" % along)
@@ -180,6 +281,14 @@ func _report(car: Node) -> void:
 		fails.append("HANDBRAKE PRODUCED NO SLIP (max %.1f deg) - the rear is not breaking away" % rad_to_deg(max_slip))
 	if min_wheels_ground < 3:
 		fails.append("CAR LEFT THE GROUND (min %d wheels down) - suspension or ride height is wrong" % min_wheels_ground)
+	if rival == null:
+		fails.append("NO RIVAL CAR - there was no AI in the race to measure")
+	else:
+		if rival_lap_time <= 0.0:
+			fails.append("AI DID NOT COMPLETE A LAP in %.0f s" % RIVAL_LAP_TIMEOUT)
+		if rival_excursions > 0:
+			fails.append("AI GOES OFF ROAD (%d excursions, worst %.1f m past the edge, %.1f%% of the lap)" % [
+				rival_excursions, rival_max_over, pct_off])
 
 	print("")
 	if fails.is_empty():
