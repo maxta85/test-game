@@ -67,6 +67,7 @@ static func _run_flat_out(t: TestHarness, car: CarBody, seconds: float) -> Dicti
 
 
 func run(t: TestHarness) -> void:
+	await _fitted_models_face_forward(t)
 	await _acceleration(t)
 	await _braking(t)
 	await _steering(t)
@@ -378,6 +379,140 @@ func _traction_limits(t: TestHarness) -> void:
 	t.ok(limit > 0.0, "wheels were loaded during the test")
 	t.fails(demand > limit + 50.0, "total tyre demand never exceeds the friction circle")
 	await t.drop(world)
+
+
+## A car model that is one yaw out drives into oncoming traffic, and nothing in
+## the physics notices. Most of the glb pack shipped facing backwards, so
+## Tools/fit_cars.gd carries a per-car yaw to turn it around. This re-derives the
+## facing from the meshes: front-of-car parts (headlights, bonnet, grille,
+## wipers, front badge) cluster at one end of the car, so the axis their mean
+## offset from the box centre points along is the nose. The generated basis has
+## to send that nose to -Z.
+##
+## Measured in the same frame as the tool: the raw glb mesh frame, with the node
+## transforms left out. fit.gd's scale and offset are derived from raw bounding
+## boxes, so the basis is expressed in that frame too.
+func _fitted_models_face_forward(t: TestHarness) -> void:
+	var checked := 0
+	var flipped := 0
+	for cid in CarFit.ALL.keys():
+		var fit: Dictionary = CarFit.ALL[cid]
+		if not bool(fit["usable"]):
+			continue
+		var scene := _load_glb("res://assets/cars/%s.glb" % cid)
+		if scene == null:
+			t.ok(false, "%s imports" % cid)
+			continue
+		var box: AABB = _raw_aabb(scene)
+		var nose: Vector3 = _nose_direction(scene, box)
+		scene.free()
+		if nose == Vector3.ZERO:
+			t.ok(false, "%s has front-end parts to tell its nose from its tail" % cid)
+			continue
+		checked += 1
+		var yaw: float = (fit["rot_deg"] as Vector3).y
+		if absf(absf(yaw) - 180.0) < 0.5:
+			flipped += 1
+		# The generated fit transform, applied exactly as fit.gd documents it.
+		var b: Basis = Basis.from_euler((fit["rot_deg"] as Vector3) * (PI / 180.0))
+		t.near((b * nose).normalized().dot(Vector3(0, 0, -1)), 1.0, 0.001,
+			"%s faces -Z once fitted (yaw %.0f deg)" % [cid, yaw])
+	t.gt(float(checked), 0.0, "at least one car was checked for facing")
+	t.gt(float(flipped), 0.0, "some cars really were reversed, not all of them")
+	t.gt(float(checked - flipped), 0.0, "some cars were already facing forward")
+	t.eq(checked, CarFit.ALL.size() - 1,
+		"every usable car was measured (au_falcon has no textures and is skipped)")
+
+
+## Which way the car points: the dominant axis of the mean offset from the box
+## centre to the front-of-car markers. Rear names are matched first so a mesh
+## called esta80_taillight_L_custom_headlight_matte does not read as a front part.
+func _nose_direction(scene: Node, box: AABB) -> Vector3:
+	var centre: Vector3 = box.get_center()
+	var front: Array[Vector3] = []
+	var stack: Array = [[scene, ""]]
+	while not stack.is_empty():
+		var e: Array = stack.pop_back()
+		var n: Node = e[0]
+		var path: String = e[1]
+		if n is Node3D:
+			path = path + "_" + String(n.name).to_lower()
+		if n is MeshInstance3D:
+			var mi := n as MeshInstance3D
+			if mi.mesh != null:
+				# The WRX names its parts by material only (Object_9 / Frontwiper1Mtl),
+				# so the material name has to be part of the label.
+				var label := path + "_" + String(mi.name).to_lower()
+				if mi.mesh.get_surface_count() > 0:
+					var mt := mi.mesh.surface_get_material(0) as BaseMaterial3D
+					if mt != null:
+						label += "_" + String(mt.resource_name).to_lower()
+				if not _is_rear_part(label) and _is_front_part(label):
+					front.append(mi.get_aabb().get_center() - centre)
+		for c in n.get_children():
+			stack.append([c, path])
+	if front.is_empty():
+		return Vector3.ZERO
+	var sum := Vector3.ZERO
+	for f in front:
+		sum += f
+	var mean: Vector3 = sum / float(front.size())
+	# The markers cluster hard at one end, so the largest component is the nose
+	# and the rest is their spread across the width.
+	var x: float = absf(mean.x)
+	var y: float = absf(mean.y)
+	var z: float = absf(mean.z)
+	var best: float = maxf(x, maxf(y, z))
+	if best <= 0.0:
+		return Vector3.ZERO
+	if best == x:
+		return Vector3(signf(mean.x), 0.0, 0.0)
+	if best == y:
+		return Vector3(0.0, signf(mean.y), 0.0)
+	return Vector3(0.0, 0.0, signf(mean.z))
+
+
+## Front-of-car parts. Deliberately narrow: a false positive here flips a car
+## that was already correct, so only unambiguous names are listed.
+func _is_front_part(label: String) -> bool:
+	for token in ["headlight", "headlamp", "hlgl", "hlmat", "hl1", "hood", "bonnet",
+			"grille", "frontbumper", "bumper_f", "frontbadge", "wiper", "windshield"]:
+		if label.contains(token):
+			return true
+	return false
+
+
+func _is_rear_part(label: String) -> bool:
+	for token in ["taillight", "tail_lamp", "tailgate", "rearbumper", "bumper_r",
+			"boot", "trunk", "diff", "revgl", "reverse", "tlgl", "tl1", "licplate"]:
+		if label.contains(token):
+			return true
+	return false
+
+
+## Bounding box of every mesh in the glb, in the raw frame the tool measures.
+func _raw_aabb(scene: Node) -> AABB:
+	var box := AABB()
+	var first := true
+	for mi in _walk(scene):
+		if mi is MeshInstance3D and (mi as MeshInstance3D).mesh != null:
+			var ab: AABB = (mi as MeshInstance3D).get_aabb()
+			if first:
+				box = ab
+				first = false
+			else:
+				box = box.merge(ab)
+	return box
+
+
+func _load_glb(path: String) -> Node:
+	var doc := GLTFDocument.new()
+	var st := GLTFState.new()
+	if not FileAccess.file_exists(path):
+		return null
+	if doc.append_from_file(path, st) != OK:
+		return null
+	return doc.generate_scene(st)
 
 
 func _stability(t: TestHarness) -> void:

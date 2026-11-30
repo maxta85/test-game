@@ -4,15 +4,15 @@ extends RefCounted
 ##
 ## How to bring an imported car model to real-world scale and Godot axes.
 ## The glb files themselves are untouched downloads; this is the transform
-## that makes them sit on the ground at the right size.
+## that makes them sit on the ground at the right size, facing -Z.
 ##
 ## Apply as: node.transform = Transform3D(Basis(rot).scaled(Vector3.ONE * s), off)
 
 const ALL := {
 	"supra_mk4": {
 		"scale": 0.010076,
-		"rot_deg": Vector3(-90.0, -0.0, 0.0),
-		"offset": Vector3(-0.0000, 0.4033, -0.0448),
+		"rot_deg": Vector3(-90.0, -180.0, 0.0),
+		"offset": Vector3(-0.0000, 0.4033, 0.0448),
 		"note": "MK4 A80",
 		"verts": 183723,
 		"textured": 14,
@@ -20,8 +20,8 @@ const ALL := {
 	},
 	"silvia_s13": {
 		"scale": 1.012533,
-		"rot_deg": Vector3(-0.0, 0.0, 0.0),
-		"offset": Vector3(-0.0000, 0.3132, 0.0605),
+		"rot_deg": Vector3(-0.0, -180.0, 0.0),
+		"offset": Vector3(-0.0000, 0.3132, -0.0605),
 		"note": "S13",
 		"verts": 41729,
 		"textured": 11,
@@ -29,8 +29,8 @@ const ALL := {
 	},
 	"silvia_s15": {
 		"scale": 0.005908,
-		"rot_deg": Vector3(-0.0, 0.0, 0.0),
-		"offset": Vector3(-1.0222, -0.0079, -0.8300),
+		"rot_deg": Vector3(-0.0, -180.0, 0.0),
+		"offset": Vector3(1.0222, -0.0079, 0.8300),
 		"note": "S15",
 		"verts": 282093,
 		"textured": 114,
@@ -47,8 +47,8 @@ const ALL := {
 	},
 	"evo_v": {
 		"scale": 0.995393,
-		"rot_deg": Vector3(-0.0, 0.0, 0.0),
-		"offset": Vector3(-0.0000, 0.2970, 0.0069),
+		"rot_deg": Vector3(-0.0, -180.0, 0.0),
+		"offset": Vector3(-0.0000, 0.2970, -0.0069),
 		"note": "CP9A, Evo6 body",
 		"verts": 72460,
 		"textured": 85,
@@ -56,8 +56,8 @@ const ALL := {
 	},
 	"vt_commodore": {
 		"scale": 0.989728,
-		"rot_deg": Vector3(-90.0, -0.0, 0.0),
-		"offset": Vector3(-0.0000, 0.0772, 0.1998),
+		"rot_deg": Vector3(-90.0, -180.0, 0.0),
+		"offset": Vector3(-0.0000, 0.0772, -0.1998),
 		"note": "VT",
 		"verts": 39541,
 		"textured": 14,
@@ -65,8 +65,8 @@ const ALL := {
 	},
 	"au_falcon": {
 		"scale": 0.010025,
-		"rot_deg": Vector3(-90.0, -0.0, 0.0),
-		"offset": Vector3(-0.0000, 2.3860, 0.6920),
+		"rot_deg": Vector3(-90.0, -180.0, 0.0),
+		"offset": Vector3(-0.0000, 2.3860, -0.6920),
 		"note": "UNUSABLE",
 		"verts": 1026571,
 		"textured": 0,

@@ -11,17 +11,30 @@ extends SceneTree
 
 ## length_axis: which local axis the uploader put the car's length on.
 ## z_up: true when the uploader used Z as the up axis (Blender-style exports).
+## yaw: extra rotation about Y, in degrees, applied after the z_up fix.
 ## target_length: real-world length in metres, from the published spec.
+##
 ## Godot's forward is -Z, so a Z-up model needs -90 deg about X: that sends the
-## model's +Y (its nose) to -Z and its +Z (its roof) to +Y. No extra yaw needed.
+## model's roof to +Y. Which end of the model that leaves at the front is a
+## separate question, and the z_up flag says nothing about it - the uploader is
+## free to point the nose at either end of that axis.
+##
+## So the facing is measured per car rather than assumed. For each glb, the
+## front and rear marker meshes (headlights, front badge, wipers at one end;
+## tail lights, boot, diffuser at the other) are located in the composed import
+## frame, and the car gets yaw=180 when the markers say its nose ends up at +Z
+## instead of -Z. Silvias, Supra, Evo, Commodore and Falcon all come out of
+## their source files facing backwards, so they are the ones flipped; the WRX is
+## already correct. The test Tests/test_vehicle.gd::fitted_models_face_forward
+## re-measures the markers and fails if this table drifts.
 const CARS := {
-	"supra_mk4":    {"z_up": true,  "length_axis": "y", "target_length": 4.514, "note": "MK4 A80"},
-	"silvia_s13":   {"z_up": false, "length_axis": "z", "target_length": 4.525, "note": "S13"},
-	"silvia_s15":   {"z_up": false, "length_axis": "z", "target_length": 4.545, "note": "S15"},
-	"wrx_gc8":      {"z_up": true,  "length_axis": "y", "target_length": 4.345, "note": "GC8 blobeye"},
-	"evo_v":        {"z_up": false, "length_axis": "z", "target_length": 4.300, "note": "CP9A, Evo6 body"},
-	"vt_commodore": {"z_up": true,  "length_axis": "y", "target_length": 4.884, "note": "VT"},
-	"au_falcon":    {"z_up": true,  "length_axis": "z", "target_length": 4.772, "note": "UNUSABLE"},
+	"supra_mk4":    {"z_up": true,  "length_axis": "y", "yaw": 180.0, "target_length": 4.514, "note": "MK4 A80"},
+	"silvia_s13":   {"z_up": false, "length_axis": "z", "yaw": 180.0, "target_length": 4.525, "note": "S13"},
+	"silvia_s15":   {"z_up": false, "length_axis": "z", "yaw": 180.0, "target_length": 4.545, "note": "S15"},
+	"wrx_gc8":      {"z_up": true,  "length_axis": "y", "yaw": 0.0,   "target_length": 4.345, "note": "GC8 blobeye"},
+	"evo_v":        {"z_up": false, "length_axis": "z", "yaw": 180.0, "target_length": 4.300, "note": "CP9A, Evo6 body"},
+	"vt_commodore": {"z_up": true,  "length_axis": "y", "yaw": 180.0, "target_length": 4.884, "note": "VT"},
+	"au_falcon":    {"z_up": true,  "length_axis": "z", "yaw": 180.0, "target_length": 4.772, "note": "UNUSABLE"},
 }
 
 var lo := Vector3(INF, INF, INF)
@@ -84,9 +97,14 @@ func _fit(cid: String) -> Dictionary:
 	# CarSpec widths do not.
 	var s: float = float(cfg["target_length"]) / measured
 
+	# Upright first, then face the car the right way round. Composing the yaw on
+	# the left keeps it a world-space turn about Y, which is what the measured
+	# nose direction refers to; the offset below is then derived from the
+	# finished basis so the car still lands centred and flat on the ground.
 	var basis := Basis.IDENTITY
 	if cfg["z_up"]:
 		basis = Basis(Vector3.RIGHT, -PI / 2.0)
+	basis = Basis(Vector3.UP, deg_to_rad(float(cfg["yaw"]))) * basis
 
 	# Pivot: after the basis, drop the car so its bounding box sits on y=0 and is
 	# centred in x and z. The origin is otherwise wherever the uploader left it,
@@ -102,8 +120,8 @@ func _fit(cid: String) -> Dictionary:
 	) * s
 
 	var out_size: Vector3 = size * s
-	print("%-14s scale=%.6f  verts=%-8d meshes=%-4d tex=%d/%d  -> %.2f x %.2f x %.2f m" % [
-		cid, s, verts, meshes, textured, meshes,
+	print("%-14s scale=%.6f yaw=%+4.0f verts=%-8d meshes=%-4d tex=%d/%d  -> %.2f x %.2f x %.2f m" % [
+		cid, s, float(cfg["yaw"]), verts, meshes, textured, meshes,
 		out_size.y, out_size.x, out_size.z])
 	return {
 		"id": cid, "note": cfg["note"], "scale": s, "basis": basis,
@@ -123,7 +141,7 @@ func _write(rows: Array) -> void:
 	f.store_line("##")
 	f.store_line("## How to bring an imported car model to real-world scale and Godot axes.")
 	f.store_line("## The glb files themselves are untouched downloads; this is the transform")
-	f.store_line("## that makes them sit on the ground at the right size.")
+	f.store_line("## that makes them sit on the ground at the right size, facing -Z.")
 	f.store_line("##")
 	f.store_line("## Apply as: node.transform = Transform3D(Basis(rot).scaled(Vector3.ONE * s), off)")
 	f.store_line("")
