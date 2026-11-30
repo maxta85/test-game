@@ -29,6 +29,7 @@ static func noise_tex(size: int, freq: float, octaves: int, seed_v: int,
 	tex.width = size
 	tex.height = size
 	tex.seamless = true
+	tex.mipmaps = true
 	tex.as_normal_map = as_normal
 	tex.noise = n
 	return tex
@@ -45,33 +46,62 @@ static func noise_tex(size: int, freq: float, octaves: int, seed_v: int,
 ## in brightness, which is what stops the road looking blotchy instead of tiled.
 static func wet_asphalt(uv_scale: float = 0.06, seed: int = 0) -> StandardMaterial3D:
 	var m := StandardMaterial3D.new()
-	# Wet asphalt is a near-mirror, so almost all the light it returns is
-	# specular reflection of the sky - and this sky is nearly black. Physically
-	# honest is also unreadable here, so the diffuse albedo is lifted well past
-	# real tarmac. It is the only thing keeping the road visible under a lamp.
-	m.albedo_color = Color(0.105, 0.108, 0.122)
-	# Wet tarmac is a mirror with a rough patch here and there. Roughness is
-	# driven by a noise texture so the reflection breaks up instead of reading
-	# as a uniform sheet of plastic.
-	m.roughness = 0.14
+	# Real tarmac reflectance, and the reason this value is *low* is the mipmaps
+	# in `noise_tex`. Without them the 5-octave normal map was sampled per pixel
+	# with nothing to average it, so every pixel picked a different facet
+	# direction: the road's diffuse `N·L` averaged low and it read as near-black,
+	# with the odd stray facet catching a streetlight as gold glitter. It looked
+	# like a wet road because the *aliasing* looked like water.
+	#
+	# A previous value of 0.105 was a deliberate lift past real tarmac to keep
+	# that black road visible. With the normals fixed, the road receives the
+	# lamps' light properly and that lift blew the surface to pure white -
+	# measured rgb(255,255,217) against a baseline of rgb(19,5,4). Real wet
+	# asphalt is very dark, so 0.05 is both the honest number and the one that
+	# lets the lane paint and the lamp pools read against it.
+	m.albedo_color = Color(0.05, 0.051, 0.058)
+	# Wet tarmac is a mirror with a rough patch here and there, and the texture
+	# drives that variation.
+	#
+	# Roughness is the number most easily got wrong here, in both directions. It
+	# *widens* the specular lobe, so with 1280 shadowless lamps on the map every
+	# increase makes every lamp contribute more: 0.34 turned a straight road into
+	# one blown sheet. Low roughness is kept deliberately - the anti-aliasing job
+	# belongs to the mipmaps, not to a roughness that costs brightness.
+	#
+	# Godot *multiplies* roughness by this texture and a raw FastNoiseLite averages
+	# ~0.5, so feeding it raw would drive roughness to near zero in places and
+	# leave isolated mirror patches. Re-ranged to 0.72-1.0 it breaks the
+	# reflection up without ever going that low: wet patches are a floor on
+	# glossiness, not the other way round.
+	m.roughness = 0.11
 	m.roughness_texture = noise_tex(256, 0.55, 4, 37 + seed * 7)
+	var wet_ramp := Gradient.new()
+	wet_ramp.set_color(0, Color(0.72, 0.72, 0.72))
+	wet_ramp.set_color(1, Color(1.0, 1.0, 1.0))
+	(m.roughness_texture as NoiseTexture2D).color_ramp = wet_ramp
 	m.metallic = 0.0
-	m.metallic_specular = 1.0
+	# Not 1.0. This scales the dielectric specular reflectance, and at 1.0 the
+	# grazing-angle Fresnel that gives a wet road its long reflections also
+	# reflects essentially the full sodium glow, so a camera looking along the
+	# road rather than down at it lit up white.
+	m.metallic_specular = 0.6
 	m.uv1_scale = Vector3(uv_scale, uv_scale, uv_scale)
 	m.uv1_triplanar = true
 	# The aggregate noise *modulates* the albedo, it does not replace it. Fed
 	# raw, FastNoiseLite averages ~0.5 and silently halves every value written
-	# above, which is how the road stayed invisible no matter how bright the
-	# lamps got. A ramp of 0.72-1.0 keeps the speckle and loses ~14%.
+	# above. A ramp of 0.72-1.0 keeps the speckle and loses ~14%.
 	m.albedo_texture = noise_tex(256, 0.9, 4, 11 + seed * 13)
 	var albedo_ramp := Gradient.new()
 	albedo_ramp.set_color(0, Color(0.72, 0.72, 0.72))
 	albedo_ramp.set_color(1, Color(1.0, 1.0, 1.0))
 	var albedo_tex := m.albedo_texture as NoiseTexture2D
 	albedo_tex.color_ramp = albedo_ramp
+	# 3 octaves at 0.18, not 5 at 0.28. The top two octaves of a 5-octave map are
+	# well under a pixel by 20 m out, so they bought aliasing and no shape.
 	m.normal_enabled = true
-	m.normal_texture = noise_tex(256, 1.6, 5, 23 + seed * 17, true)
-	m.normal_scale = 0.28
+	m.normal_texture = noise_tex(256, 1.6, 3, 23 + seed * 17, true)
+	m.normal_scale = 0.18
 	# No flat emission. An emissive floor lifts the whole surface evenly and
 	# kills the specular contrast that actually makes a road look wet.
 	m.emission_enabled = false
