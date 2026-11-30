@@ -88,6 +88,7 @@ func run(t: TestHarness) -> void:
 	await _spec_numbers(t)
 	await _exterior(t)
 	await _car_models(t)
+	await _cars_face_forward(t)
 
 
 ## The garage stat card is only as honest as `zero_to_hundred()`. It used to be an
@@ -189,6 +190,52 @@ func _exterior(t: TestHarness) -> void:
 ## the whole suite still passed - a box car is correct behaviour, so nothing
 ## else could fail. Assert the model is actually there or the mapping rots
 ## unnoticed.
+## Every modelled car has to face the way it drives.
+##
+## This reads the model as the game actually places it - the real fit transform,
+## the real glb, the real node tree - and works out which end is the nose from
+## the shape alone: a tail carries the wing, the spoiler or the boot lip at its
+## extreme end, and the greenhouse sits back from the nose. It never reads
+## rot_deg, the CARS table or usable. Those are the answers being tested, and a
+## test that reads its own answer passes whatever they happen to say.
+##
+## What is asserted is the nose SIGN, so a 180 deg yaw is a failure and so is a
+## model the probe cannot resolve. Zero is deliberately not a pass: "could not
+## tell which end is the front" is the state where a car can quietly be driving
+## backwards, and letting it pass is how that ships.
+func _cars_face_forward(t: TestHarness) -> void:
+	var world := make_world(t)
+	var checked := 0
+	for car_id in CarVisual.MODELS:
+		var model_id: String = CarVisual.MODELS[car_id]
+		if not bool(CarFit.ALL.get(model_id, {}).get("usable", false)):
+			continue
+		checked += 1
+		var vis := CarVisual.new()
+		vis.name = "Vis_%s" % car_id
+		world.add_child(vis)
+		vis.build(CarDB.get_spec(car_id))
+		var model := vis.get_node_or_null("Model") as Node3D
+		t.ok(model != null, "%s gets its imported model" % car_id)
+		if model == null:
+			vis.queue_free()
+			continue
+		# Measured in the CAR's frame, which is the CarVisual's own: -Z there is
+		# the way the car drives. Probing the Model node instead would divide its
+		# transform back out again and measure the glb exactly as downloaded -
+		# which is the bug, not the fix for it.
+		var probe := CarVisual.probe_nose(CarVisual.probe_points(vis))
+		var nose: float = probe["sign"]
+		# 0 on either signal means that signal had no margin to work with, or the
+		# two disagreed - which is why the label carries all three numbers and not
+		# just the verdict. "+1 means the nose is at +Z", i.e. the wrong way.
+		t.ok(nose < 0.0, "%s (%s) points forward: nose %+.0f, tip %+.0f, roof %+.0f" % [
+			car_id, model_id, nose, probe["tip"], probe["cabin"]])
+	t.eq(checked, CarVisual.MODELS.size(),
+		"every modelled car was checked, not silently skipped")
+	await t.drop(world)
+
+
 func _car_models(t: TestHarness) -> void:
 	var world := make_world(t)
 	var car := spawn(world, "kairo_s13")

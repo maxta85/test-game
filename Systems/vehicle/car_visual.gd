@@ -53,6 +53,18 @@ const TAIL_BRAKING := 4.0   ## ... and with them on. This is a brake light; it
 const REVERSE_IDLE := 0.0
 const REVERSE_ON := 4.0
 
+## probe_nose: slices along the length, the outer band each end that counts as
+## the "tip", the half-width of the roofline smoothing window, how far below the
+## peak still counts as roof, and the smallest tip-height and roof offset that
+## are a real difference rather than noise. All deliberately blunt: the probe
+## has to give the same answer for seven different downloads, so it only calls
+## a model it can call decisively and reports UNKNOWN on the rest.
+const PROBE_BINS := 48
+const PROBE_TIP_BAND := 0.06
+const PROBE_SMOOTH := 1
+const PROBE_PLATEAU := 0.01     ## fraction of the height below the peak
+const PROBE_MIN_MARGIN := 0.05  ## fraction of the height / length
+
 var spec: CarSpec
 
 var _wheels: Array = []          ## [{ "name": String, "steer": Node3D, "spin": Node3D }]
@@ -132,6 +144,156 @@ func _build_model() -> bool:
 	add_child(holder)
 	holder.add_child(scene)
 	return true
+
+
+## Which way a car's nose points, worked out from its geometry and nothing
+## else. `points` are vertex positions already expressed in the frame being
+## asked about - the CarVisual's own space for a model that has been placed, or
+## raw glb space for one that has not.
+##
+## Returns {"sign": -1.0 or +1.0, ...}: -1 means the nose points along -Z of
+## that frame, which is what a car in this project must do, because forward is
+## -Z. sign 0.0 means the geometry would not support a call.
+##
+## Two independent signals, both from the shape of the body, have to agree
+## before this answers:
+##
+##   tip    A car's tail carries the highest bodywork at its extreme end - the
+##          spoiler, wing or ducktail, or at minimum a boot lid that stands
+##          above the bonnet. Its nose stops at the bonnet line and is the lower
+##          of the two ends. (Every one of these models has a wing or a boot
+##          lip: measured 0.87-0.94 of the roof height at the tail against
+##          0.47-0.62 at the nose.)
+##   cabin  The greenhouse is set back, so the end FURTHER from the roof is the
+##          nose. Measured as the centre of the roofline plateau, smoothed so a
+##          16-vertex aerial or a bonnet-mounted engine poking through the
+##          panel cannot become the "roof".
+##
+## Neither signal can be satisfied by reading the fit table back, which is the
+## point: it is how Tools/measure_cars.gd decided the table in the first place,
+## and how the regression test checks that the transform which was applied
+## still leaves the car pointing the right way.
+static func probe_nose(points: PackedVector3Array) -> Dictionary:
+	var out := {"sign": 0.0, "tip": 0.0, "cabin": 0.0, "tip_neg": 0.0,
+		"tip_pos": 0.0, "roof_z": 0.0, "len": 0.0, "height": 0.0}
+	if points.size() < 64:
+		return out
+	var lo := points[0]
+	var hi := points[0]
+	for i in range(1, points.size()):
+		lo = Vector3(minf(lo.x, points[i].x), minf(lo.y, points[i].y), minf(lo.z, points[i].z))
+		hi = Vector3(maxf(hi.x, points[i].x), maxf(hi.y, points[i].y), maxf(hi.z, points[i].z))
+	var size: Vector3 = hi - lo
+	var length: float = size.z
+	var height: float = size.y
+	out["len"] = length
+	out["height"] = height
+	# Is this car-shaped at all? Ratios, not absolute sizes: one of these glbs
+	# measures 4 cm long and another 17 m, and a metre threshold threw the 4 cm
+	# one away before it could be classified.
+	if length <= 0.0 or height <= 0.0 or size.x <= 0.0:
+		return out
+	var over_height: float = length / height
+	var over_width: float = length / size.x
+	if not (over_height > 1.9 and over_height < 6.0 \
+			and over_width > 1.9 and over_width < 6.5):
+		return out
+
+	# Top-of-body profile, one sample per slice of the length.
+	var top := PackedFloat32Array()
+	var n := PackedInt32Array()
+	for i in PROBE_BINS:
+		top.append(-INF)
+		n.append(0)
+	for i in points.size():
+		var b: int = clampi(int((points[i].z - lo.z) / length * float(PROBE_BINS)),
+			0, PROBE_BINS - 1)
+		top[b] = maxf(top[b], points[i].y)
+		n[b] += 1
+
+	var band: int = maxi(2, int(float(PROBE_BINS) * PROBE_TIP_BAND))
+	var tip_neg := -INF
+	for i in band:
+		tip_neg = maxf(tip_neg, top[i])
+	var tip_pos := -INF
+	for i in range(PROBE_BINS - band, PROBE_BINS):
+		tip_pos = maxf(tip_pos, top[i])
+	out["tip_neg"] = tip_neg
+	out["tip_pos"] = tip_pos
+
+	# Smoothed roofline, then the plateau at the top of it. The window is narrow
+	# on purpose: widen it and the plateau swallows the backlight, the boot lid
+	# and - on the Commodore - a bonnet-mounted engine, and the roof stops being
+	# the roof. Narrow is still enough to stop a 16-vertex aerial winning.
+	var smooth := PackedFloat32Array()
+	for i in PROBE_BINS:
+		var s := 0.0
+		var c := 0
+		for j in range(i - PROBE_SMOOTH, i + PROBE_SMOOTH + 1):
+			if j >= 0 and j < PROBE_BINS and n[j] > 0:
+				s += top[j]
+				c += 1
+		smooth.append(s / float(maxi(c, 1)))
+	var peak := -INF
+	for i in PROBE_BINS:
+		if n[i] > 0:
+			peak = maxf(peak, smooth[i])
+	var roof_z := 0.0
+	var roof_n := 0.0
+	for i in PROBE_BINS:
+		if n[i] > 0 and smooth[i] >= peak - height * PROBE_PLATEAU:
+			roof_z += (lo.z + length * (float(i) + 0.5) / float(PROBE_BINS)) * float(n[i])
+			roof_n += float(n[i])
+	if roof_n > 0.0:
+		roof_z = roof_z / roof_n
+	out["roof_z"] = roof_z
+
+	# Signal 1: the lower end is the nose. Under 5% of the height is a tie the
+	# shape cannot break (a wingless boot against a high bonnet), and guessing
+	# there is how this went wrong the first time.
+	var tip_v := 0.0
+	if absf(tip_neg - tip_pos) > height * PROBE_MIN_MARGIN:
+		tip_v = 1.0 if tip_neg > tip_pos else -1.0
+	# Signal 2: the nose is the end further from the roof, so a roofline forward
+	# of centre puts the nose at +Z.
+	var cabin_v := 0.0
+	if roof_n > 0.0 and absf(roof_z - (lo.z + length * 0.5)) > length * PROBE_MIN_MARGIN:
+		cabin_v = 1.0 if roof_z < lo.z + length * 0.5 else -1.0
+	out["tip"] = tip_v
+	out["cabin"] = cabin_v
+	# Two independent signals that disagree mean this model is not resolvable.
+	# Saying so beats picking one and being wrong again.
+	if tip_v != 0.0 and cabin_v != 0.0 and tip_v != cabin_v:
+		return out
+	out["sign"] = tip_v if tip_v != 0.0 else cabin_v
+	return out
+
+
+## Every mesh vertex under `node`, expressed in `node`'s own local space. For a
+## CarVisual that is the car's frame, so a probe of it answers "which way does
+## this car face" rather than "which way does the download face".
+static func probe_points(node: Node3D) -> PackedVector3Array:
+	var out := PackedVector3Array()
+	var to_local := node.global_transform.affine_inverse()
+	_collect_points(node, to_local, out)
+	return out
+
+
+static func _collect_points(node: Node, to_local: Transform3D, out: PackedVector3Array) -> void:
+	if node is MeshInstance3D:
+		var mi := node as MeshInstance3D
+		var m := mi.mesh
+		if m != null:
+			for s in m.get_surface_count():
+				var arr := m.surface_get_arrays(s)
+				if arr[Mesh.ARRAY_VERTEX] == null:
+					continue
+				var vs: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+				var xf := to_local * mi.global_transform
+				for i in vs.size():
+					out.append(xf * vs[i])
+	for c in node.get_children():
+		_collect_points(c, to_local, out)
 
 
 func _build_shell() -> void:
