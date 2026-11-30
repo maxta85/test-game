@@ -41,7 +41,16 @@ func _initialize() -> void:
 		if filter != "" and not name.contains(filter):
 			continue
 		var script: Script = load(path)
-		if script == null:
+		# `load` does NOT return null for a file that fails to parse - it
+		# returns a non-null but unusable GDScript, so a null check alone lets a
+		# broken file through to `script.new()` below, which throws inside
+		# `_initialize` and leaves `quit()` unreached. The process then runs a
+		# headless SceneTree forever with no output and no exit code, because
+		# there is no timeout in test.sh. Measured: exit 124, no summary line,
+		# 134 assertions counted and the last suite never ran.
+		# `can_instantiate` is the check that actually distinguishes a usable
+		# script from a parse failure.
+		if script == null or not script.can_instantiate():
 			t.suite(name)
 			t.ok(false, "suite failed to load: %s" % path)
 			continue

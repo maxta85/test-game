@@ -9,6 +9,13 @@ var passed: int = 0
 var failed: int = 0
 var _suite: String = ""
 var _failures: Array[String] = []
+## Per-suite tally. `summary` prints one `-- <name>: N passed, N failed` line per
+## suite because a total that moves between two identical runs cannot be
+## attributed to anything otherwise: the global number is the only other thing
+## reported, so the delta lands on the merge gate as "the tests are flaky" with
+## no way to tell which suite actually changed.
+var _tally: Array[Dictionary] = []
+var _cur: Dictionary = {}
 ## Set by the runner. MainLoop is null inside `_init`, so the tree is handed in.
 var tree: SceneTree = null
 
@@ -35,10 +42,15 @@ func drop(node: Node) -> void:
 
 func suite(name: String) -> void:
 	_suite = name
+	_cur = {"name": name, "passed": 0, "failed": 0}
+	_tally.append(_cur)
 	print("\n  %s" % name)
 
 
 func ok(condition: bool, label: String) -> bool:
+	if not _cur.is_empty():
+		var key: String = "passed" if condition else "failed"
+		_cur[key] = int(_cur.get(key, 0)) + 1
 	if condition:
 		passed += 1
 		print("    [PASS] %s" % label)
@@ -72,6 +84,9 @@ func fails(cond: bool, label: String) -> bool:
 
 
 func summary() -> int:
+	print("")
+	for e in _tally:
+		print("    -- %s: %d passed, %d failed" % [e["name"], e["passed"], e["failed"]])
 	print("\n%s\n  %d passed, %d failed\n%s" % ["=".repeat(58), passed, failed, "=".repeat(58)])
 	for f in _failures:
 		print("  FAILED: %s" % f)
