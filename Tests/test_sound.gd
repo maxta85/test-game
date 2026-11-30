@@ -66,6 +66,21 @@ const CRASH_KPH := 54.0
 ## reported and the cue played.
 const CRASH_FRAMES := 40
 
+## A captured buffer under this RMS is silence, whatever a meter said about the
+## same window: the buses read -92 dBFS when only a bed's own silence is
+## playing, and 0.0 outright when nothing is.
+const SILENT_RMS := 0.0005
+## The floor a real sound has to clear off its bus to be heard over a night
+## street. The quietest thing that is meant to be audible is the night bed at
+## 0.0084, and the loudest thing that is meant to be silent is 0.00002, so this
+## sits in the middle of a hundredfold gap rather than near either edge.
+const LIVE_RMS := 0.004
+## The engine written at a fixed rpm for the pitch checks, and the rpm the
+## firing pulse train should put that at for a four and a six: rpm/60 * cyl/2.
+const PITCH_RPM := 3000.0
+const PITCH_HZ_4 := 100.0
+const PITCH_HZ_6 := 150.0
+
 var _tree: SceneTree
 var _service: AudioService
 var _director: AudioDirector
@@ -90,12 +105,13 @@ func run(t: TestHarness) -> void:
 	await _at_rest(t)
 	await _beds(t)
 	await _engine(t)
+	await _cylinders(t)
 	await _tyres(t)
 	await _collision(t)
 	await _ui(t)
 	await _countdown(t)
 	await _quiet_again(t)
-	_bank(t)
+	_declared(t)
 
 
 # ------------------------------------------------------------------- at rest
@@ -111,6 +127,17 @@ func _at_rest(t: TestHarness) -> void:
 	t.between(engine, -200.0, SILENT, "an engine with no car is silent  (%.1f dB)" % engine)
 	var sfx := await _peak(AudioBuses.SFX)
 	t.between(sfx, -200.0, SILENT, "and so are the tyres  (%.1f dB)" % sfx)
+
+	# The same claim on the samples rather than on the meter, because "silent" is
+	# the one word in this file that cannot be trusted to a number that has
+	# already been through a log and a fader. This is the evidence: two buffers
+	# of nothing.
+	var engine_buf := await _capture(AudioBuses.ENGINE, 0.5)
+	var sfx_buf := await _capture(AudioBuses.SFX, 0.5)
+	t.ok(_rms(engine_buf) < SILENT_RMS,
+			"captured engine is silence  (rms %.6f)" % _rms(engine_buf))
+	t.ok(_rms(sfx_buf) < SILENT_RMS,
+			"captured SFX is silence too  (rms %.6f)" % _rms(sfx_buf))
 
 
 # --------------------------------------------------------------------- beds
@@ -132,6 +159,40 @@ func _beds(t: TestHarness) -> void:
 	var later := await _peak(AudioBuses.MUSIC, WATCH_LOOP)
 	t.between(later, BED_AUDIBLE, 6.0,
 			"and it is still going half a second later  (%.1f dB)" % later)
+
+	# The buffers themselves, and what they say about the mix. A bed that is
+	# quieter than nothing is a bed that is not there; a bed louder than the
+	# music is the bug MIX was written to stop and did not.
+	# Whole loops, because the music bed's level is not flat over its eight
+	# seconds - a 0.6 s window lands somewhere different on the filter's cycle
+	# every run, which is a comparison that moves by 3 dB for reasons that have
+	# nothing to do with the mix.
+	var loop := maxf(float(AudioBeds.RECIPES["music"]["dur"]),
+			float(AudioBeds.RECIPES["night"]["dur"])) + 0.3
+	var music_buf := await _capture(AudioBuses.MUSIC, loop)
+	var night_buf := await _capture(AudioBuses.AMBIENCE, loop)
+	var m_rms := _rms(music_buf)
+	var n_rms := _rms(night_buf)
+	t.ok(m_rms > LIVE_RMS, "the music bed is a non-silent buffer  (rms %.5f)" % m_rms)
+	t.ok(n_rms > LIVE_RMS, "and so is the night  (rms %.5f)" % n_rms)
+	t.ok(m_rms > n_rms,
+			"and the music is the louder of the two  (%.5f vs %.5f, %.1f dB)" % [
+					m_rms, n_rms, _db(m_rms) - _db(n_rms)])
+	t.ok(absf(_corr(music_buf, night_buf)) < 0.4,
+			"and they are two sounds rather than one  (corr %.2f)" % _corr(music_buf, night_buf))
+
+	# Every musical rate in a bed has to divide its loop, or the loop is audible
+	# as a loop: the crossfade joins the tail to the head arithmetically, but it
+	# cannot join a pulse that arrives 0.4 of the way through its decay to one
+	# that has not started. 72 BPM over eight seconds was 9.6 pulses.
+	var beats := AudioBeds.PAD_PULSE_BPM / 60.0 * float(AudioBeds.RECIPES["music"]["dur"])
+	t.ok(absf(beats - roundf(beats)) < 0.001,
+			"the music bed's pulse divides its loop  (%.1f pulses in %.1f s)" % [
+					beats, float(AudioBeds.RECIPES["music"]["dur"])])
+	for i in AudioBeds.CRICKET_GATE_HZ.size():
+		var cycles: float = AudioBeds.CRICKET_GATE_HZ[i] * float(AudioBeds.RECIPES["night"]["dur"])
+		t.ok(absf(cycles - roundf(cycles)) < 0.001,
+				"and cricket %d divides the night  (%.1f cycles)" % [i, cycles])
 
 
 # ------------------------------------------------------------------- engine
@@ -158,8 +219,60 @@ func _engine(t: TestHarness) -> void:
 	var hot := await _peak(AudioBuses.ENGINE)
 	t.between(hot, AUDIBLE, 6.0, "and on full throttle it is louder  (%.1f dB)" % hot)
 	t.gt(hot - idle, 3.0, "by %d dB" % int(hot - idle))
+	var revs := _car.engine_rpm
+	t.gt(revs, _car.spec.idle_rpm * 2.0,
+			"the revs themselves moved, so the louder engine is the drivetrain  (%.0f rpm)" % revs)
+
+	# The note, not the loudness. rpm is written straight onto the car here: this
+	# is the audio path under test (car -> bridge -> synth -> bus) and the
+	# drivetrain's half of it is the line above. A held rpm is the only way to
+	# read a pitch out of a buffer, because a capture over a rev-up is a sweep and
+	# a sweep has no note to measure.
 	_car.throttle = 0.0
-	await _frames(20)
+	await _stop_the_car()
+	# `engine_rpm` is derived - the drivetrain rewrites it every step from the
+	# wheels and the throttle - so a written value lasts exactly one frame. A
+	# frozen body is what holds a note still long enough to measure one, and the
+	# bridge goes on reading the car every physics frame either way.
+	_car.freeze = true
+	_car.engine_rpm = PITCH_RPM
+	await _frames(4)
+	var buf := await _capture(AudioBuses.ENGINE, 0.5)
+	t.ok(_rms(buf) > LIVE_RMS, "the engine is a non-silent buffer  (rms %.5f)" % _rms(buf))
+	var hz := _hz(buf, 400.0)
+	t.ok(absf(hz - PITCH_HZ_4) <= 12.0,
+			"and it sounds the rpm says it should  (%.0f rpm on four cylinders is %.0f Hz, measured %.1f)" % [
+					PITCH_RPM, PITCH_HZ_4, hz])
+	_car.freeze = false
+	_car.engine_rpm = _car.spec.idle_rpm
+	await _frames(2)
+
+
+# ------------------------------------------------------------------ cylinders
+
+## Two cars, one rpm, and the pitch has to differ by the cylinder ratio. This is
+## the symptom a player describes as "the cars all sound the same": the whole
+## point of the table in `AudioService.CYLINDERS` is 4 firing pulses against 6.
+func _cylinders(t: TestHarness) -> void:
+	_car.queue_free()
+	await _frames(3)
+	# shinobi_rs: the all-pounds AWD six against kairo_s13's turbo four.
+	_car = _make_car("shinobi_rs")
+	await _frames(4)
+	_car.freeze = true
+	_car.engine_rpm = PITCH_RPM
+	await _frames(4)
+	var six := await _capture(AudioBuses.ENGINE, 0.5)
+	var six_hz := _hz(six, 400.0)
+	t.ok(_rms(six) > LIVE_RMS, "the six is a non-silent buffer  (rms %.5f)" % _rms(six))
+	t.ok(absf(six_hz - PITCH_HZ_6) <= 12.0,
+			"and six cylinders at %.0f rpm is %.0f Hz  (measured %.1f)" % [
+					PITCH_RPM, PITCH_HZ_6, six_hz])
+	t.eq(_director.engine_synth().cylinders, 6,
+			"and the voice was retuned to six for this car")
+	_car.freeze = false
+	_car.engine_rpm = _car.spec.idle_rpm
+	await _frames(2)
 
 
 # -------------------------------------------------------------------- tyres
@@ -191,6 +304,8 @@ func _tyres(t: TestHarness) -> void:
 					closed, bed.volume_db])
 	var slid := await _peak(AudioBuses.SFX)
 	t.between(slid, AUDIBLE, 6.0, "a full slide is a squeal on the bus  (%.1f dB)" % slid)
+	var squeal := await _capture(AudioBuses.SFX, 0.3)
+	t.ok(_rms(squeal) > LIVE_RMS, "and the squeal is a non-silent buffer  (rms %.5f)" % _rms(squeal))
 	t.gt(slid - rest, CAUSED, "which is %d dB above the quiet road" % int(slid - rest))
 
 	# The whole climb, one physics frame at a time, is a slew the whole way: a
@@ -229,6 +344,7 @@ func _collision(t: TestHarness) -> void:
 	# The quiet road, before anything is thrown: a baseline measured after the
 	# throw would be a baseline of the car's own tyres.
 	var before := await _peak(AudioBuses.SFX)
+	var fx := _capture_open(AudioBuses.SFX, 0.8)
 	_car.set_physics_process(true)
 	var wall := _wall()
 	_car.global_position = wall.position + Vector3(0, _car.spec.tyre_radius + 0.02, CRASH_GAP)
@@ -243,6 +359,8 @@ func _collision(t: TestHarness) -> void:
 	_heard["hit"] = true
 	var hit := await _peak(AudioBuses.SFX)
 	t.between(hit, AUDIBLE, 6.0, "and it is loud on the bus  (%.1f dB)" % hit)
+	var crash := _capture_close(fx, AudioBuses.SFX)
+	t.ok(_rms(crash) > LIVE_RMS, "and the crash is a non-silent buffer  (rms %.5f)" % _rms(crash))
 	t.gt(hit - before, CAUSED, "which is %d dB above the quiet road" % int(hit - before))
 
 	# A pile-up is many contacts in a row, and a stream of thumps is a machine
@@ -264,11 +382,17 @@ func _collision(t: TestHarness) -> void:
 ## stack to click.
 func _ui(t: TestHarness) -> void:
 	var before := await _peak(AudioBuses.SFX)
+	# The click is 140 ms long, so the window opens first and the press happens
+	# inside it: captured afterwards it is 140 ms of silence.
+	var fx := _capture_open(AudioBuses.SFX, 0.5)
+	await _tree.process_frame
 	_service._on_ui()
 	t.eq(_director.last_cue, "ui_ok", "a UI press is a click  (got \"%s\")" % _director.last_cue)
 	_heard["ui_ok"] = true
 	var clicked := await _peak(AudioBuses.SFX)
 	t.between(clicked, AUDIBLE, 6.0, "and it clicks on the bus  (%.1f dB)" % clicked)
+	var click := _capture_close(fx, AudioBuses.SFX)
+	t.ok(_rms(click) > LIVE_RMS, "and the click is a non-silent buffer  (rms %.5f)" % _rms(click))
 	t.gt(clicked - before, CAUSED, "which is %d dB above the quiet road" % int(clicked - before))
 
 
@@ -283,6 +407,7 @@ func _countdown(t: TestHarness) -> void:
 	_service.bridge.race = race
 	var before := await _peak(AudioBuses.SFX)
 	var seq: Array[String] = []
+	var fx := _capture_open(AudioBuses.SFX, 0.8)
 	for lights in [3, 2, 1, 0, 0, 0]:
 		race.lights = lights
 		await _frames(2)
@@ -294,6 +419,7 @@ func _countdown(t: TestHarness) -> void:
 		_heard[name] = true
 	var beeped := await _peak(AudioBuses.SFX)
 	t.between(beeped, AUDIBLE, 6.0, "and the countdown is on the bus  (%.1f dB)" % beeped)
+	t.ok(_rms(beeps) > LIVE_RMS, "and it is a non-silent buffer  (rms %.5f)" % _rms(beeps))
 	t.gt(beeped - before, CAUSED, "which is %d dB above the quiet road" % int(beeped - before))
 	_service.bridge.race = null
 
@@ -334,15 +460,65 @@ func _quiet_again(t: TestHarness) -> void:
 
 # --------------------------------------------------------------- the bank
 
-## The list and the triggers have to be the same list. This is the check that
-## found `screech`: a correct, expensive recipe in the bank with nothing playing
-## it, which every synthesis gate in the repository passed.
-func _bank(t: TestHarness) -> void:
+## The audio reachability invariant, in the shape `test_0reachability.gd` takes
+## for every other subsystem: a declared sound counts as shipped only when
+## something can actually play it.
+##
+## Two halves, because either alone misses a real bug. The dynamic half is the
+## sweep above: every cue in the bank has to have fired during this session, so a
+## trigger that was deleted cannot quietly leave a recipe behind. The static half
+## is that the name has to appear somewhere outside the file that declares it and
+## outside this suite: `AudioCues.RECIPES["screech"]` was a correct, expensive
+## recipe that nothing played, ever, and a bank entry driven only by a test is
+## the same bug artkit was - it compiles, its own suite is green, and it is dead.
+func _declared(t: TestHarness) -> void:
+	var sources := _sources()
 	for name in AudioCues.names():
-		t.ok(_heard.has(name), "cue %s is played by something in the game" % name)
+		var where := _referenced_by(sources, name, "res://Audio/audio_cues.gd")
+		t.ok(not where.is_empty(),
+				"cue %s is reachable from the game's own code%s" % [
+						name, "" if where.is_empty() else " (%s)" % ", ".join(where)])
+		t.ok(_heard.has(name), "and it played during this session")
 	for name in AudioBeds.RECIPES.keys():
-		var bed := _tree.root.find_child("Bed_" + String(name).capitalize(), true, false) as AudioStreamPlayer
-		t.ok(bed != null and bed.playing, "bed %s has a player running it" % name)
+		var where := _referenced_by(sources, name, "res://Audio/audio_beds.gd")
+		t.ok(not where.is_empty(),
+				"bed %s is reachable from the game's own code%s" % [
+						name, "" if where.is_empty() else " (%s)" % ", ".join(where)])
+		var player := _service.get_node_or_null("Bed_" + String(name).capitalize())
+		t.ok(player != null and (player as AudioStreamPlayer).playing,
+				"and it has a player running it")
+
+
+## The non-test sources that mention `name` as a quoted string, minus the file
+## that declares it. `Tests/` is excluded because a trigger that only ever
+## appears here is a trigger the player never gets.
+func _referenced_by(sources: Dictionary, name: String, bank: String) -> Array[String]:
+	var needle := '"%s"' % name
+	var hits: Array[String] = []
+	for path in sources:
+		if path == bank or path.begins_with("res://Tests/") or path.begins_with("res://addons/"):
+			continue
+		if String(sources[path]).contains(needle):
+			hits.append(path)
+	return hits
+
+
+## Every `.gd` the project ships, read once.
+func _sources() -> Dictionary:
+	var out := {}
+	_walk("res://", out)
+	return out
+
+
+func _walk(dir: String, out: Dictionary) -> void:
+	for f in DirAccess.get_files_at(dir):
+		if f.ends_with(".gd"):
+			var path := dir.path_join(f)
+			if not path.begins_with("res://.godot/"):
+				out[path] = FileAccess.get_file_as_string(path)
+	for sub in DirAccess.get_directories_at(dir):
+		if not sub.begins_with("."):
+			_walk(dir.path_join(sub), out)
 
 
 # ----------------------------------------------------------------- fixtures
@@ -442,6 +618,98 @@ func _slide(amount: float) -> void:
 ## right have to be read together: two windows of the same noise bed are two
 ## different pieces of noise, and comparing their peaks measures the bed's
 ## noise rather than the mixer.
+## The audio server's own capture on a bus: the samples the mix actually
+## carried, rather than what a meter says it carried. `get_buffer` consumes, and
+## rejects a read as long as the ring it is reading, so this drains in chunks.
+## This is the only path that produces the evidence - a non-silent buffer per
+## sound - rather than a summary of one.
+func _capture(bus: String, secs: float) -> PackedFloat32Array:
+	var fx := _capture_open(bus, secs)
+	await _tree.create_timer(secs).timeout
+	return _capture_close(fx, bus)
+
+
+## Opened and closed separately for the one-shots, which are over in a tenth of a
+## second: the cause has to happen *inside* the window, and a meter only proves
+## the window was long enough afterwards.
+func _capture_open(bus: String, secs: float) -> AudioEffectCapture:
+	var fx := AudioEffectCapture.new()
+	fx.set_buffer_length(secs + 1.0)
+	AudioServer.add_bus_effect(AudioServer.get_bus_index(bus), fx, 0)
+	return fx
+
+
+func _capture_close(fx: AudioEffectCapture, bus: String) -> PackedFloat32Array:
+	var stereo := PackedVector2Array()
+	while fx.can_get_buffer(2048):
+		stereo.append_array(fx.get_buffer(2048))
+	AudioServer.remove_bus_effect(AudioServer.get_bus_index(bus), 0)
+	var out := PackedFloat32Array()
+	out.resize(stereo.size())
+	for i in stereo.size():
+		out[i] = stereo[i].x
+	return out
+
+
+func _rms(buf: PackedFloat32Array) -> float:
+	if buf.is_empty():
+		return 0.0
+	var sum := 0.0
+	for v in buf:
+		sum += v * v
+	return sqrt(sum / float(buf.size()))
+
+
+func _db(rms: float) -> float:
+	return 20.0 * log(maxf(rms, 1e-9)) / log(10.0)
+
+
+## The loudest frequency in the signal, by Goertzel over a Hann-windowed prefix.
+## Counting waveform peaks would be wrong on an engine: it is a pulse train with
+## strong harmonics, and once the filter opens the peak count stops being the
+## pitch. Resolution is the rate over the prefix, so the tolerances here are a
+## couple of bins rather than a hair.
+func _hz(buf: PackedFloat32Array, max_hz: float) -> float:
+	var rate := AudioServer.get_mix_rate()
+	var n := mini(buf.size(), 8192)
+	if n < 256:
+		return 0.0
+	var top := clampi(int(max_hz * float(n) / rate), 1, n / 2 - 1)
+	var best := -1.0
+	var best_hz := 0.0
+	for k in range(1, top + 1):
+		var w := TAU * float(k) / float(n)
+		var re := 0.0
+		var im := 0.0
+		for i in n:
+			var x := buf[i] * (0.5 - 0.5 * cos(TAU * float(i) / float(n)))
+			re += x * cos(w * float(i))
+			im += x * sin(w * float(i))
+		var mag := re * re + im * im
+		if mag > best:
+			best = mag
+			best_hz = float(k) * rate / float(n)
+	return best_hz
+
+
+## How much of one signal is the other, -1..1. Two beds that are the same sound
+## correlate near 1 whatever their levels; two different ones do not.
+func _corr(a: PackedFloat32Array, b: PackedFloat32Array) -> float:
+	var n := mini(a.size(), b.size())
+	if n < 256:
+		return 0.0
+	var sa := 0.0
+	var sb := 0.0
+	var sab := 0.0
+	for i in n:
+		sa += a[i] * a[i]
+		sb += b[i] * b[i]
+		sab += a[i] * b[i]
+	if sa <= 0.0 or sb <= 0.0:
+		return 0.0
+	return sab / sqrt(sa * sb)
+
+
 func _peak_both(bus: String, secs: float = WATCH) -> Vector2:
 	var idx := AudioServer.get_bus_index(bus)
 	var peak := Vector2(-200.0, -200.0)

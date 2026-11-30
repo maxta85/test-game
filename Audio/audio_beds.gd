@@ -50,7 +50,13 @@ const RECIPES := {
 ## is.
 const PAD_HZ := [55.0, 82.41, 110.0, 130.81, 164.81, 246.94]
 const DETUNE := 1.0035
-const PAD_PULSE_BPM := 72.0
+## A whole number of pulses per loop, or the loop is audible as a loop: at 72
+## BPM the eight second bed carried 9.6 of them, so every eight seconds the
+## crossfade joined a decayed pulse (0.015 of full) to a fresh one (1.0), and the
+## first beat of every lap of the loop arrived through an 80 ms fade instead of
+## its own attack. 75 BPM is ten pulses in eight seconds and costs nothing to
+## hear; the tempos either side of it are the same music.
+const PAD_PULSE_BPM := 75.0
 ## The filter breathes on an eight second cycle, so the pad is never quite the
 ## same brightness twice and an eight second loop does not read as eight
 ## seconds. Every rate in this file is a whole number of cycles per loop: a

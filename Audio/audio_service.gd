@@ -35,8 +35,16 @@ const MIX := {
 ## Trim on each bed, in dB, after the bus. The tyre loop is synthesised loud
 ## because it is the one sound here that has to cut through an engine at full
 ## load, and it is quiet in the mix until the tyres are actually sliding.
+## Measured off the buses with the real game booted: the night carried
+## rms 0.042 against the music's 0.022, so the ambience sat 3.3 dB on top of the
+## music it is supposed to sit under - which is the one thing `MIX` above exists
+## to prevent, and the reason a player says the soundtrack makes no sense. The
+## night is pulse-heavy (crickets gated at 11 and 7.25 Hz over broadband air)
+## where the music is a sustained pad, so the two synthesised gains do not
+## produce equal loudness and a small trim does not either: this is the measured
+## 6 dB that puts the night under the music, to about -0.7 dB.
 const MUSIC_DB := -3.0
-const NIGHT_DB := -4.0
+const NIGHT_DB := -10.0
 const TYRE_DB := -6.0
 
 ## Cylinders per car, which is what sets an engine's pitch: a four-stroke fires
